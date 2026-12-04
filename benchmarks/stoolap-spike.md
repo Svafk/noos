@@ -55,15 +55,25 @@ target/debug/pas-stoolap-spike verify /tmp/pas-x86
 5. **`AS OF` history does not survive a checkpoint or a reopen.** The same
    query that works in the session (E, U4a, U4b) is refused after
    `PRAGMA checkpoint` in that session (P2, P3) and after the database is
-   closed and opened again (P4, P5). In this run the reopen followed the
-   checkpoint, and closing a database checkpoints it by default, so the two
-   causes were not separated. History kept as explicit rows (query B) is
-   unaffected (P6). A PAS adapter therefore cannot use `AS OF` for anything
-   that has to hold across a migration.
+   closed and opened again (P4, P5). A restart alone is enough: with
+   `checkpoint_on_close=off` and no checkpoint requested, the committed rows
+   are back after the reopen (R2) and the same `AS OF` queries are refused
+   (R3, R4). History kept as explicit rows (query B) is unaffected (P6). A
+   PAS adapter therefore cannot use `AS OF` for anything that has to hold
+   across a restart or a migration.
 6. **A closed database directory can be copied and opened.** The copy passes
    `PRAGMA verify` and holds the same logical content as the source (X1 to
    X6). The copy included `db.lock`; the copy opened with it present.
-7. **x86-64 and ARM64 read each other's files, with a caveat.** A database
+7. **The engine's lock guards a directory, not an agent.** A second process
+   is refused while the first holds the database open (L1). A copy of the
+   directory taken while the database is open, with nothing checkpointed,
+   opens in a second process while the source is still open, passes
+   `PRAGMA verify` and holds the same logical content (L2 to L4). The copy
+   was taken while no write was in progress; a copy taken during a write was
+   not tried. Two live copies of one agent's state are therefore one
+   directory copy away, and single ownership has to be enforced by the PAS
+   lease and by whoever checks the epoch, not by the storage engine.
+8. **x86-64 and ARM64 read each other's files, with a caveat.** A database
    written by an x86-64 build was opened by the ARM64 build, and the reverse:
    `PRAGMA verify` reported every volume `ok`, and the digest of the logical
    content was `dfc05cfbd98ebd12` on both sides in both directions. The x86-64
@@ -71,7 +81,8 @@ target/debug/pas-stoolap-spike verify /tmp/pas-x86
    between two physical machines, between operating systems, or to a
    big-endian target was made.
 
-Not covered: concurrent writers, crash recovery, an upgrade between Stoolap
+Not covered: concurrent writers, a process killed in the middle of a write,
+a copy taken during a write, an upgrade between Stoolap
 versions, and any measurement of size or time. Whether the HNSW graph is
 stored or recomputed at open was not examined; X6 shows only that the vector
 query answers correctly on the copy.
@@ -125,6 +136,14 @@ U1b that means the engine refused the statement.
 | X4 | `PRAGMA verify` on the copy | worked | all 9 tables `ok` |
 | X5 | logical content of the copy equals the source | worked | identical, digest a0fd4871ad3efc8b |
 | X6 | query A on the copy | worked | 2 row(s): k1,k5 |
+| R1 | `AS OF TRANSACTION` in the session, `checkpoint_on_close=off`, no checkpoint | worked | 3 row(s): k1,k2,k3 |
+| R2 | committed rows are present after close and reopen without a checkpoint | worked | 1 row(s): k1 |
+| R3 | `AS OF TRANSACTION` after close and reopen without a checkpoint | did not work | invalid argument: AS OF TRANSACTION 21: the transaction has no committed write in the history the database keeps |
+| R4 | `AS OF TIMESTAMP` after close and reopen without a checkpoint | did not work | invalid argument: AS OF point is before the oldest point the database keeps: the oldest point it can read is 2026-12-04 18:48:13.815630 UTC |
+| L1 | a second process is refused while the first holds the database open | worked | refused: error: database is locked by another process |
+| L2 | copy the directory while the database is open, nothing checkpointed | worked | 2 file(s), 11944 bytes |
+| L3 | a second process opens the copy while the source is still open | worked | opened; arch aarch64 digest dfc05cfbd98ebd12; PRAGMA verify: 9 table(s) ok |
+| L4 | logical content of the live copy equals the source | worked | identical, digest dfc05cfbd98ebd12 |
 
 The digest is 64-bit FNV-1a over a text dump of every table in key order. It
 compares two dumps and is not a cryptographic hash.

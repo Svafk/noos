@@ -663,19 +663,151 @@ fn run(workdir: &Path) -> Result<(), String> {
         Err(error) => report.add("X3", "open the copy", Err(error.to_string())),
     }
 
+    restart_without_checkpoint(&workdir.join("restart"), &mut report)?;
+    live_copy(
+        &workdir.join("live"),
+        &workdir.join("live-copy"),
+        &mut report,
+    )?;
+
     report.print();
     Ok(())
+}
+
+/// Creates the schema and inserts the seed rows, failing on the first error.
+fn create_and_seed(db: &Database) -> Result<(), String> {
+    let mut report = Report::new();
+    create_schema(db, &mut report);
+    if let Some((id, probe, Err(error))) = report.lines.iter().find(|line| line.2.is_err()) {
+        return Err(format!("{id} {probe}: {error}"));
+    }
+    seed(db)
+}
+
+/// Does a restart alone end `AS OF` history? The database is opened with
+/// `checkpoint_on_close=off` and no checkpoint is requested, so the close
+/// leaves the write-ahead log as it is.
+fn restart_without_checkpoint(dir: &Path, report: &mut Report) -> Result<(), String> {
+    let dsn = format!("{}?checkpoint_on_close=off", dsn(dir));
+    let db = Database::open(&dsn).map_err(|e| e.to_string())?;
+    create_and_seed(&db)?;
+    let mut tx = db.begin().map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE journal_steps SET status = 'committed' WHERE step_id = 1042",
+        (),
+    )
+    .map_err(|e| e.to_string())?;
+    let txn = tx.id();
+    tx.commit().map_err(|e| e.to_string())?;
+    thread::sleep(Duration::from_millis(1100));
+    let before_change = engine_now(&db)?;
+    thread::sleep(Duration::from_millis(1100));
+    exec(
+        &db,
+        "UPDATE memory_items SET retired_step = 1310
+         WHERE retired_step IS NULL AND provenance ->> 'source_step' = '1042'",
+        (),
+    )?;
+
+    let as_of_txn = format!("AS OF TRANSACTION {txn}");
+    let as_of_time = format!("AS OF TIMESTAMP '{before_change}'");
+    report.add(
+        "R1",
+        "AS OF TRANSACTION in the session, checkpoint_on_close=off, no checkpoint",
+        expect_first_column(query(&db, &beliefs(&as_of_txn), ()), "k1,k2,k3"),
+    );
+    db.close().map_err(|e| e.to_string())?;
+    drop(db);
+    let db = Database::open(&dsn).map_err(|e| e.to_string())?;
+    report.add(
+        "R2",
+        "committed rows are present after close and reopen without a checkpoint",
+        expect_first_column(query(&db, &beliefs(""), ()), "k1"),
+    );
+    report.add(
+        "R3",
+        "AS OF TRANSACTION after close and reopen without a checkpoint",
+        expect_first_column(query(&db, &beliefs(&as_of_txn), ()), "k1,k2,k3"),
+    );
+    report.add(
+        "R4",
+        "AS OF TIMESTAMP after close and reopen without a checkpoint",
+        expect_first_column(query(&db, &beliefs(&as_of_time), ()), "k1,k2,k3"),
+    );
+    db.close().map_err(|e| e.to_string())
+}
+
+/// Runs this program's `verify` command on `dir` in a second process.
+fn verify_in_second_process(dir: &Path) -> Result<String, String> {
+    let program = env::current_exe().map_err(|e| e.to_string())?;
+    let output = process::Command::new(program)
+        .arg("verify")
+        .arg(dir)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+/// What happens when a database that is still open is opened a second time,
+/// or copied and the copy opened?
+fn live_copy(source: &Path, copy: &Path, report: &mut Report) -> Result<(), String> {
+    let db = Database::open(&dsn(source)).map_err(|e| e.to_string())?;
+    create_and_seed(&db)?;
+    let source_dump = dump(&db)?;
+
+    report.add(
+        "L1",
+        "a second process is refused while the first holds the database open",
+        match verify_in_second_process(source) {
+            Err(error) => Ok(format!("refused: {error}")),
+            Ok(_) => Err("the second process opened the database".to_string()),
+        },
+    );
+    report.add(
+        "L2",
+        "copy the directory while the database is open, nothing checkpointed",
+        copy_dir(source, copy).map(|(files, bytes)| format!("{files} file(s), {bytes} bytes")),
+    );
+    report.add(
+        "L3",
+        "a second process opens the copy while the source is still open",
+        verify_in_second_process(copy).map(|out| {
+            let digest_line = out.lines().next().unwrap_or("").to_string();
+            let all_ok = out.matches("\"ok\"").count();
+            format!("opened; {digest_line}; PRAGMA verify: {all_ok} table(s) ok")
+        }),
+    );
+    report.add(
+        "L4",
+        "logical content of the live copy equals the source",
+        Database::open(&dsn(copy))
+            .map_err(|e| e.to_string())
+            .and_then(|copy_db| {
+                let copy_dump = dump(&copy_db);
+                copy_db.close().map_err(|e| e.to_string())?;
+                let copy_dump = copy_dump?;
+                if copy_dump == source_dump {
+                    Ok(format!("identical, digest {}", digest(&copy_dump)))
+                } else {
+                    Err(format!(
+                        "differs: source {} copy {}",
+                        digest(&source_dump),
+                        digest(&copy_dump)
+                    ))
+                }
+            }),
+    );
+    db.close().map_err(|e| e.to_string())
 }
 
 fn write(dir: &Path) -> Result<(), String> {
     fresh_dir(dir)?;
     let db = Database::open(&dsn(dir)).map_err(|e| e.to_string())?;
-    let mut report = Report::new();
-    create_schema(&db, &mut report);
-    if let Some((id, probe, Err(error))) = report.lines.iter().find(|line| line.2.is_err()) {
-        return Err(format!("{id} {probe}: {error}"));
-    }
-    seed(&db)?;
+    create_and_seed(&db)?;
     query(&db, "PRAGMA checkpoint", ())?;
     println!("arch {} digest {}", env::consts::ARCH, digest(&dump(&db)?));
     db.close().map_err(|e| e.to_string())
