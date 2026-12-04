@@ -7,4 +7,5 @@ builds them for a bare-metal target to keep that true.
 
 | Crate | Content | Status |
 | --- | --- | --- |
-| `journal/` (`pas-journal`) | Single-writer, signed, hash-linked, append-only log | Skeleton |
+| `cbor/` (`pas-cbor`) | Deterministic CBOR codec for everything that is hashed or signed; does not allocate | Implemented, tested |
+| `journal/` (`pas-journal`) | Single-writer, signed, hash-linked, append-only log | Encoding and signature envelope; entries, chain and storage trait not yet |

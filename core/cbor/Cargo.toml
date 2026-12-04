@@ -1,0 +1,10 @@
+[package]
+name = "pas-cbor"
+description = "Deterministic CBOR for the PAS signed core: a strict, allocation-free codec"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
