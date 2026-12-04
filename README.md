@@ -70,7 +70,7 @@ The repository is a Rust workspace. Any directory under `core/`, `storage/`,
 | `conformance/` | Conformance and negative test suite | Empty |
 | `benchmarks/` | Reproducible measurements | Stoolap spike (`stoolap-spike.md`, `stoolap-spike/`) |
 | `examples/` | Worked scenarios | Empty |
-| `research/` | Prior-art comparison | Empty |
+| `research/` | Prior-art comparison | Prior-art matrix (`prior-art-matrix.md`) |
 
 ## Development
 
