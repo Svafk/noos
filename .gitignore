@@ -1,0 +1,7 @@
+# Local-only working material (tracking, research notes, drafts)
+internal/
+
+target/
+.DS_Store
+.collab/
+*.swp
