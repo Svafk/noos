@@ -63,7 +63,7 @@ The repository is a Rust workspace. Any directory under `core/`, `storage/`,
 
 | Path | Content | State |
 | --- | --- | --- |
-| `specification/` | PAS specification drafts and recorded decisions | Scope statement (`scope.md`) |
+| `specification/` | PAS specification drafts and recorded decisions | Scope statement (`scope.md`), decisions (`decisions.md`) |
 | `core/` | Reference implementation in Rust (`no_std`-compatible core) | `core/journal` (`pas-journal`) skeleton |
 | `storage/` | Storage adapters, one crate per engine | Empty |
 | `adapters/` | Runtime adapters, one crate per agent runtime | Empty |
@@ -82,8 +82,11 @@ runs the same command on every push and pull request:
 cargo fmt --check && cargo test -q && cargo clippy --all-targets -- -D warnings
 ```
 
-CI also builds the core crates for a bare-metal target
+CI also builds every crate under `core/` for a bare-metal target
 (`thumbv7em-none-eabi`) to keep them free of `std`.
+
+The workspace warns on undocumented public items and the check treats
+warnings as errors, so every public item needs a doc comment.
 
 The planned Stoolap storage adapter sets the lower bound on the toolchain:
 Stoolap 0.5.1 as published on crates.io declares `rust-version = "1.88"`, and

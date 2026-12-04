@@ -5,7 +5,7 @@ PAS specification drafts and recorded decisions.
 | Document | Content | Status |
 | --- | --- | --- |
 | `scope.md` | Scope statement and glossary | Draft |
-| `decisions.md` | Recorded design decisions | Planned |
+| `decisions.md` | Recorded design decisions | K2 (encoding of the signed core) |
 | `PAS-0001.md` | State model | Planned |
 | `PAS-0002.md` | Package format | Planned |
 | `PAS-0003.md` | Migration protocol | Planned |
