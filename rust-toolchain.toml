@@ -1,0 +1,5 @@
+[toolchain]
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]
+# A bare-metal target, used to check that the core crates build without std.
+targets = ["thumbv7em-none-eabi"]

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+# Every directory under these paths that holds a Cargo.toml is a member.
+members = ["core/*", "storage/*", "adapters/*", "conformance/*", "benchmarks/*", "examples/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+repository = "https://github.com/Svafk/noos"
+# No license has been chosen yet; nothing is published until one is.
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

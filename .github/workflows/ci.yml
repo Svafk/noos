@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Installs the toolchain, components and targets pinned in rust-toolchain.toml.
+      - name: Install toolchain
+        run: rustup toolchain install
+      - name: Check
+        run: cargo fmt --check && cargo test -q && cargo clippy --all-targets -- -D warnings
+      - name: Build core without std
+        run: cargo build -q -p pas-journal --target thumbv7em-none-eabi

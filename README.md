@@ -57,17 +57,39 @@ safe roaming across arbitrary, untrusted hosts.
 
 ## Repository layout
 
-The repository is being set up. Planned directories:
+The repository is a Rust workspace. Any directory under `core/`, `storage/`,
+`adapters/`, `conformance/`, `benchmarks/` or `examples/` that holds a
+`Cargo.toml` is a workspace member.
 
-| Path | Content |
-| --- | --- |
-| `specification/` | PAS specification drafts and recorded decisions |
-| `core/` | Reference implementation in Rust (`no_std`-compatible core) |
-| `storage/` | Storage adapters |
-| `conformance/` | Conformance and negative test suite |
-| `benchmarks/` | Reproducible measurements |
-| `examples/` | Worked scenarios |
-| `research/` | Prior-art comparison |
+| Path | Content | State |
+| --- | --- | --- |
+| `specification/` | PAS specification drafts and recorded decisions | Scope statement (`scope.md`) |
+| `core/` | Reference implementation in Rust (`no_std`-compatible core) | `core/journal` (`pas-journal`) skeleton |
+| `storage/` | Storage adapters, one crate per engine | Empty |
+| `adapters/` | Runtime adapters, one crate per agent runtime | Empty |
+| `conformance/` | Conformance and negative test suite | Empty |
+| `benchmarks/` | Reproducible measurements | Empty |
+| `examples/` | Worked scenarios | Empty |
+| `research/` | Prior-art comparison | Empty |
+
+## Development
+
+The Rust toolchain is pinned in `rust-toolchain.toml` (currently 1.98.1);
+`rustup` installs it on first use. One command checks the workspace, and CI
+runs the same command on every push and pull request:
+
+```sh
+cargo fmt --check && cargo test -q && cargo clippy --all-targets -- -D warnings
+```
+
+CI also builds the core crates for a bare-metal target
+(`thumbv7em-none-eabi`) to keep them free of `std`.
+
+The planned Stoolap storage adapter sets the lower bound on the toolchain:
+Stoolap 0.5.1 as published on crates.io declares `rust-version = "1.88"`, and
+its `main` branch declares 1.89 (both read on 2026-12-04). The pinned
+toolchain satisfies both. The workspace does not declare a minimum supported
+Rust version of its own yet.
 
 ## Related work
 
