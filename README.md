@@ -68,7 +68,7 @@ The repository is a Rust workspace. Any directory under `core/`, `storage/`,
 | `storage/` | Storage adapters, one crate per engine | Empty |
 | `adapters/` | Runtime adapters, one crate per agent runtime | Empty |
 | `conformance/` | Conformance and negative test suite | Empty |
-| `benchmarks/` | Reproducible measurements | Empty |
+| `benchmarks/` | Reproducible measurements | Stoolap spike (`stoolap-spike.md`, `stoolap-spike/`) |
 | `examples/` | Worked scenarios | Empty |
 | `research/` | Prior-art comparison | Empty |
 
