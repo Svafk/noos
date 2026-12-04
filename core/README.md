@@ -9,3 +9,4 @@ builds them for a bare-metal target to keep that true.
 | --- | --- | --- |
 | `cbor/` (`pas-cbor`) | Deterministic CBOR codec for everything that is hashed or signed; does not allocate | Implemented, tested |
 | `journal/` (`pas-journal`) | Single-writer, signed, hash-linked, append-only log | Encoding and signature envelope; entries, chain and storage trait not yet |
+| `model/` (`pas-model`) | State model of PAS-0001: closed, versioned schema and strict decoder | Draft, schema version 1 |

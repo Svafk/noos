@@ -1,0 +1,17 @@
+[package]
+name = "enterprise-procurement"
+description = "PAS worked scenario: a purchase requisition that needs a budget check and a human approval"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pas-model = { path = "../../core/model" }
+
+[dev-dependencies]
+# Validates the encoded states against the CDDL of the specification.
+cddl-cat = "0.7.1"
+
+[lints]
+workspace = true

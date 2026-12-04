@@ -1,0 +1,319 @@
+; PAS-0001 state model, schema version 1.
+;
+; CDDL (RFC 8610) for the objects defined in PAS-0001.md. The encoding is
+; deterministic CBOR as stated there: every map and array has a definite
+; length, integers are in their shortest form, map keys are in ascending
+; order, and no object holds a member that is not listed here.
+;
+; A variant with fields is written [index, [field, ...]].
+
+state = {
+  0: 1,                      ; schema version
+  1: seq,                    ; as_of
+  2: identity,
+  3: intent,
+  4: execution,
+  5: memory,
+  6: world,
+  7: capabilities,
+  8: transactions,
+  9: trust,
+  10: resources,
+  11: [* bound-declaration],
+}
+
+; --- primitives -----------------------------------------------------------
+
+digest = bytes .size 32          ; SHA-256
+agent-id = bytes .size 32
+idempotency-key = bytes .size 16
+timestamp = uint                 ; milliseconds since 1970-01-01T00:00:00Z
+seq = uint                       ; journal sequence number
+uint32 = 0..4294967295
+principal-id = tstr
+tool-id = tstr
+
+effect-class = &(pure-read: 0, idempotent: 1, compensable: 2, at-most-once: 3)
+
+; An integer in a value is in the range of a signed 64-bit integer.
+value = nil / bool / int / tstr / [* value] / { * tstr => value }
+
+; --- identity -------------------------------------------------------------
+
+identity = {
+  0: agent-id,
+  1: tstr,                   ; name
+  2: principal-id,           ; owner
+  3: timestamp,              ; created_at
+  ? 4: fork-origin,
+}
+
+fork-origin = { 0: agent-id, 1: seq }
+
+; --- intent ---------------------------------------------------------------
+
+intent = {
+  0: [* instruction],
+  1: [* goal],
+  2: [* constraint],
+}
+
+instruction = { 0: tstr, 1: principal-id, 2: seq }
+
+goal = {
+  0: uint32,                 ; id
+  1: tstr,                   ; statement
+  2: goal-status,
+  3: principal-id,           ; set_by
+  4: seq,                    ; set_at
+  ? 5: uint32,               ; parent
+}
+
+goal-status = &(active: 0, achieved: 1, abandoned: 2)
+
+constraint = { 0: uint32, 1: rule, 2: principal-id, 3: seq }
+
+rule = [0, [timestamp]]                ; deadline
+     / [1, [tool-id, principal-id]]    ; approval required: tool, approver
+     / [2, [uint32]]                   ; within budget
+     / [3, [tool-id]]                  ; forbidden
+
+; --- execution ------------------------------------------------------------
+
+execution = {
+  0: [* step],
+  ? 1: uint32,               ; cursor
+  2: [* approval],
+}
+
+step = {
+  0: uint32,                 ; id
+  1: uint32,                 ; goal
+  2: tstr,                   ; summary
+  3: action,
+  4: step-status,
+  5: [* uint32],             ; after
+}
+
+action = [0, []]                       ; decide
+       / [1, [tool-id]]                ; call
+       / [2, [uint32]]                 ; await approval of a step's call
+
+step-status = [0, []]                  ; pending
+            / [1, [idempotency-key]]   ; started
+            / [2, [seq]]               ; done
+            / [3, [seq]]               ; failed
+            / [4, [block-reason]]      ; blocked
+
+block-reason = &(missing-tool: 0, missing-grant: 1, budget-exhausted: 2, needs-human: 3)
+
+approval = {
+  0: uint32,                 ; id
+  1: uint32,                 ; step
+  2: principal-id,           ; approver
+  3: tool-call,
+  4: seq,                    ; requested_at
+  5: decision,
+  ? 6: timestamp,            ; expires_at
+}
+
+decision = [0, []]                     ; pending
+         / [1, [seq]]                  ; granted
+         / [2, [seq]]                  ; denied
+
+; --- memory ---------------------------------------------------------------
+
+memory = { 0: [* fact], 1: [* rebuildable] }
+
+fact = {
+  0: uint,                   ; id
+  1: fact-kind,
+  2: tstr,                   ; content
+  3: origin,
+  4: source,
+  5: seq,                    ; recorded_at
+  ? 6: timestamp,            ; valid_from
+  ? 7: timestamp,            ; valid_to
+  ? 8: retirement,
+}
+
+fact-kind = &(semantic: 0, episodic: 1, procedural: 2)
+origin = &(provided: 0, observed: 1, inferred: 2)
+
+source = [0, [principal-id]]           ; a principal
+       / [1, [tool-id, seq]]           ; a tool result
+       / [2, [seq]]                    ; a model output
+       / [3, [agent-id, digest]]       ; an import: agent, package
+
+retirement = { 0: seq, 1: retire-reason, ? 2: uint }
+retire-reason = &(superseded: 0, contradicted: 1, expired: 2, poisoned: 3)
+
+rebuildable = { 0: recipe, 1: seq }
+
+recipe = [0, [embedding-recipe]]
+       / [1, [summary-recipe]]
+
+embedding-recipe = {
+  0: corpus,
+  1: model-ref,
+  2: uint32,                 ; dimensions
+  3: metric,
+  4: bool,                   ; normalized
+  5: chunking,
+}
+
+summary-recipe = { 0: corpus, 1: model-ref, 2: uint32 }
+
+corpus = &(facts: 0, messages: 1, artefacts: 2)
+metric = &(cosine: 0, euclidean: 1, inner-product: 2)
+chunking = { 0: chunk-unit, 1: uint32, 2: uint32 }
+chunk-unit = &(whole: 0, characters: 1, tokens: 2)
+
+; --- world ----------------------------------------------------------------
+
+world = { 0: [* observation], 1: [* artefact-ref], 2: [* handle] }
+
+observation = {
+  0: tstr,                   ; subject
+  1: value,
+  2: timestamp,              ; observed_at
+  3: seq,                    ; result
+  ? 4: timestamp,            ; stale_after
+}
+
+artefact-ref = {
+  0: digest,
+  1: tstr,                   ; media type
+  2: uint,                   ; size in bytes
+  ? 3: tstr,                 ; name
+}
+
+handle = {
+  0: tstr,                   ; service
+  1: handle-kind,
+  2: tstr,                   ; id
+  3: seq,                    ; result
+  4: disposition,
+}
+
+handle-kind = &(record: 0, task: 1, context: 2)
+disposition = &(carried: 0, reestablish: 1, via-origin: 2)
+
+; --- capabilities ---------------------------------------------------------
+
+capabilities = { 0: [* tool-ref], 1: [* grant] }
+
+tool-ref = {
+  0: tool-id,
+  1: digest,                 ; schema
+  2: effect-class,
+  ? 3: tool-id,              ; compensation
+}
+
+grant = {
+  0: uint32,                 ; id
+  1: tstr,                   ; capability
+  2: [* tool-id],
+  3: principal-id,           ; grantor
+  4: seq,                    ; granted_at
+  5: binding,
+  6: credential-ref,
+  ? 7: timestamp,            ; expires_at
+  ? 8: quantity,             ; limit
+  ? 9: uint32,               ; parent
+  ? 10: seq,                 ; revoked_at
+}
+
+binding = &(agent: 0, device: 1)
+credential-ref = { 0: tstr, 1: tstr }  ; issuer, handle
+
+quantity = { 0: unit, 1: uint }
+
+unit = [0, [tstr]]                     ; currency, ISO 4217 code, minor units
+     / [1, []]                         ; tokens
+     / [2, []]                         ; calls
+     / [3, []]                         ; milliseconds
+
+; --- transactions ---------------------------------------------------------
+
+transactions = { 0: [* effect] }
+
+effect = {
+  0: idempotency-key,
+  1: tool-id,
+  2: effect-class,
+  3: digest,                 ; digest of the encoded tool call
+  4: seq,                    ; intent_at
+  5: effect-status,
+  ? 6: uint32,               ; step
+  ? 7: uint32,               ; grant
+  ? 8: quantity,             ; cost
+}
+
+effect-status = [0, []]                ; intended
+              / [1, [seq]]             ; confirmed
+              / [2, [seq]]             ; failed
+              / [3, [seq]]             ; compensated
+              / [4, []]                ; needs a human
+
+; --- trust and policy -----------------------------------------------------
+
+trust = { 0: [* principal], 1: policy-ref, 2: execution-profile }
+
+principal = { 0: principal-id, 1: principal-kind, 2: tstr }
+principal-kind = &(user: 0, operator: 1, service: 2, agent: 3)
+
+policy-ref = { 0: digest, 1: tstr, 2: uint32 }
+
+execution-profile = { 0: model-ref, 1: runtime-ref }
+model-ref = { 0: tstr, 1: tstr, 2: tstr }   ; family, name, version
+runtime-ref = { 0: tstr, 1: tstr }          ; name, version
+
+; --- resources ------------------------------------------------------------
+
+resources = { 0: [* budget] }
+
+budget = { 0: uint32, 1: quantity, 2: uint, 3: principal-id }
+
+; --- bound state ----------------------------------------------------------
+
+bound-declaration = { 0: bound-kind, 1: tstr }
+
+bound-kind = &(
+  model-weights: 0,
+  inference-cache: 1,
+  encrypted-reasoning: 2,
+  provider-handle: 3,
+  credential: 4,
+  device-handle: 5,
+  platform-image: 6,
+)
+
+; --- journal entry contents -----------------------------------------------
+
+message = {
+  0: role,
+  ? 1: principal-id,         ; from
+  2: [* part],
+}
+
+role = &(principal: 0, agent: 1)
+
+part = [0, [tstr]]
+     / [1, [artefact-ref]]
+
+tool-call = {
+  0: tool-id,
+  1: digest,                 ; schema
+  2: value,                  ; args
+  ? 3: uint32,               ; step
+  ? 4: uint32,               ; grant
+}
+
+tool-result = {
+  0: result-status,
+  1: value,
+  2: [* artefact-ref],
+}
+
+result-status = &(succeeded: 0, failed: 1)

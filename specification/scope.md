@@ -12,7 +12,7 @@ same authority and without a half-finished side effect happening twice.
 - **Mechanical continuity.** A migration starts at a quiescence point, moves a
   signed package that the destination verifies before use, and ends with one
   lease holder. Loading a package executes nothing. After a failed migration
-  exactly one copy is active.
+  exactly one copy holds the lease and at most one copy acts.
 - **State continuity.** Goals, plan, step cursor, pending approvals, memory
   with provenance and effect records arrive complete and verifiable against
   the journal. A pending approval is never skipped.
@@ -67,7 +67,7 @@ lease can read it and cannot act on it.
 | Grant | A record that a principal delegated a capability to the agent, with scope and expiry. A grant refers to credentials and never contains them. |
 | Effect class | The declared retry behaviour of a tool: pure read, idempotent by key, compensable, or at-most-once (requires a human). |
 | Portable | State that is carried in a package and is meaningful on any conforming runtime. |
-| Rebuildable | Derived state, such as embeddings, summaries and indexes. A package carries its source and recipe; the destination recomputes it. |
+| Rebuildable | Derived state, such as embeddings, summaries and indexes. A package carries its source and recipe; the destination recomputes it, and can resume without it. |
 | Bound | State tied to one model, provider, account or device, such as model weights, KV caches, encrypted reasoning, provider handles and API keys. It cannot be represented in a package. |
 | Quiescence | A point at which no model or tool call is in flight, the journal is flushed and every open intent is recorded. |
 | Fork | Creation of a new agent identity from a copy of the state, with attenuated or divided authority. Two live copies under one identity is not a valid state. |
