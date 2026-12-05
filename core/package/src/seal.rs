@@ -40,7 +40,7 @@ pub struct Contents<'a> {
 /// Why a package could not be built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// The contents would not verify; the step of PAS-0002, section 6, is
+    /// The contents would not verify; the step of PAS-0002, section 7, is
     /// named. Nothing is sealed that the destination would refuse.
     Invalid(open::Error),
     /// The signer failed.

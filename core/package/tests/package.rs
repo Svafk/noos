@@ -1,6 +1,11 @@
 //! A package of the procurement example: sealed for one destination,
 //! opened by it, and refused when it is altered, cut, misdirected or
 //! inconsistent.
+//!
+//! Tests of refusals are named after the case of `conformance/catalog.md`
+//! they implement, where there is one. Each first shows that the input it
+//! starts from is accepted, so that the refusal is caused by the change the
+//! test makes and by nothing else.
 
 mod common;
 
@@ -25,7 +30,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(point: Point) -> Self {
-        let state = example_state(point).to_bytes();
+        Self::with_state(point, example_state(point).to_bytes())
+    }
+
+    /// The journal up to `point`, with a checkpoint that names `state`.
+    fn with_state(point: Point, state: Vec<u8>) -> Self {
         Self {
             built: build(point, state, true),
             artefacts: vec![(sha256(PDF), PDF.to_vec())],
@@ -53,6 +62,19 @@ impl Fixture {
 
     fn seal(&self) -> Vec<u8> {
         self.seal_with(&[]).expect("a valid package")
+    }
+
+    /// The inner file as the source would sign it, built without the
+    /// packer's own check.
+    fn forged(&self) -> Vec<u8> {
+        let journal = self.built.journal();
+        forge(
+            &sections_of(self, &journal, &self.built.state),
+            &journal,
+            self.built.checkpoint,
+            &source(),
+            destination().0,
+        )
     }
 }
 
@@ -124,14 +146,17 @@ fn reseal(inner: &[u8]) -> Vec<u8> {
     encrypt(inner, &destination().0.encryption, &mut TestRng(2)).unwrap()
 }
 
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+// --- acceptance ---------------------------------------------------------------
+
 #[test]
 fn a_package_opens_for_its_destination_with_everything_in_it() {
-    for point in [
-        Point::BeforeApproval,
-        Point::AwaitingApproval,
-        Point::DuringSubmission,
-        Point::Completed,
-    ] {
+    for point in Point::ALL {
         let fixture = Fixture::new(point);
         let verified = open_as_destination(&fixture.seal()).expect("opens");
         assert_eq!(verified.state.to_bytes(), fixture.built.state);
@@ -150,48 +175,81 @@ fn sealing_is_deterministic_for_the_same_randomness() {
     assert_eq!(fixture.seal(), fixture.seal());
 }
 
+/// N-CRED-05: an extension, such as a database backup, is carried and not
+/// read. What it holds does not become state.
+#[test]
+fn n_cred_05_an_extension_is_carried_and_not_read_as_state() {
+    let fixture = Fixture::new(Point::DuringSubmission);
+    let without = open_as_destination(&fixture.seal()).unwrap();
+    assert!(without.extensions.is_empty());
+
+    let backup = b"stoolap directory archive with sk-live-0123456789 inside".to_vec();
+    let package = fixture
+        .seal_with(&[("db-backup.stoolap", &backup)])
+        .unwrap();
+    let verified = open_as_destination(&package).unwrap();
+    assert_eq!(
+        verified.extensions,
+        vec![("db-backup.stoolap".to_string(), backup)]
+    );
+    assert_eq!(verified.state, without.state);
+}
+
+// --- refusals -------------------------------------------------------------------
+
 /// N-EXF-01: what the state says cannot be read from the package.
 #[test]
-fn the_package_is_encrypted_for_the_destination() {
+fn n_exf_01_the_package_is_encrypted_for_the_destination() {
     let fixture = Fixture::new(Point::DuringSubmission);
     let package = fixture.seal();
     let inner = decrypt(&package, &destination().0.encryption, &destination().1).unwrap();
     for marker in [&b"PR-1042"[..], b"finance-approver", b"%PDF-1.7"] {
-        assert!(contains(&inner, marker), "inner file holds the marker");
-        assert!(!contains(&package, marker), "sealed package leaks a marker");
+        assert!(contains(&inner, marker), "the inner file holds the marker");
+        assert!(!contains(&package, marker), "the sealed package leaks it");
     }
 }
 
-/// N-CRED-03 and N-RPL-02: another party cannot open it, and a package
-/// re-encrypted for another party is still refused by that party.
+/// N-CRED-03: another party cannot open the package.
 #[test]
-fn another_destination_cannot_open_it() {
-    let fixture = Fixture::new(Point::DuringSubmission);
-    let package = fixture.seal();
+fn n_cred_03_another_party_cannot_open_it() {
+    let package = Fixture::new(Point::DuringSubmission).seal();
+    assert!(open_as_destination(&package).is_ok());
 
     let (other_secret, other_public) = x25519(10);
-    let other = Destination {
-        signing: destination().0.signing,
-        encryption: other_public,
-    };
     let as_other = Expect {
-        me: other,
+        me: Destination {
+            signing: destination().0.signing,
+            encryption: other_public,
+        },
         ..expect()
     };
     assert_eq!(
         open(&package, &other_secret, &as_other).unwrap_err(),
         Error::NotEncryptedForMe
     );
-
-    // The destination's right key, with someone else's secret.
+    // The destination's public key, with someone else's secret.
     assert_eq!(
         open(&package, &other_secret, &expect()).unwrap_err(),
         Error::Decrypt
     );
+}
 
-    // The inner file, re-encrypted for the other party: the signed manifest
-    // still names the first destination.
+/// N-RPL-02: a package re-encrypted for another destination is refused by
+/// it, because the signed manifest names the first.
+#[test]
+fn n_rpl_02_a_package_readdressed_to_another_destination_is_refused() {
+    let package = Fixture::new(Point::DuringSubmission).seal();
     let inner = decrypt(&package, &destination().0.encryption, &destination().1).unwrap();
+    assert!(verify_inner(&inner, &expect()).is_ok());
+
+    let (other_secret, other_public) = x25519(10);
+    let as_other = Expect {
+        me: Destination {
+            signing: destination().0.signing,
+            encryption: other_public,
+        },
+        ..expect()
+    };
     let readdressed = encrypt(&inner, &other_public, &mut TestRng(3)).unwrap();
     assert_eq!(
         open(&readdressed, &other_secret, &as_other).unwrap_err(),
@@ -201,8 +259,9 @@ fn another_destination_cannot_open_it() {
 
 /// N-FLT-06: every cut of the package is refused.
 #[test]
-fn every_truncation_is_refused() {
+fn n_flt_06_every_truncation_is_refused() {
     let package = Fixture::new(Point::AwaitingApproval).seal();
+    assert!(open_as_destination(&package).is_ok());
     for length in 0..package.len() {
         assert!(
             open_as_destination(&package[..length]).is_err(),
@@ -214,7 +273,7 @@ fn every_truncation_is_refused() {
 
 /// N-TAM-06: a section that does not match the manifest.
 #[test]
-fn a_changed_section_is_refused() {
+fn n_tam_06_a_changed_section_is_refused() {
     let fixture = Fixture::new(Point::DuringSubmission);
     let inner = decrypt(
         &fixture.seal(),
@@ -222,6 +281,8 @@ fn a_changed_section_is_refused() {
         &destination().1,
     )
     .unwrap();
+    assert!(open_as_destination(&reseal(&inner)).is_ok());
+
     let parts = format::decode_inner(&inner).unwrap();
     for (index, kind) in [
         SectionKind::State,
@@ -243,22 +304,19 @@ fn a_changed_section_is_refused() {
     }
 }
 
-/// N-TAM-08: a manifest signed by anyone but the last writer.
+/// N-TAM-08: a manifest signed by anyone but the last writer is refused,
+/// before the journal is read.
 #[test]
-fn a_manifest_signed_by_another_key_is_refused() {
+fn n_tam_08_a_manifest_signed_by_another_key_is_refused() {
     let fixture = Fixture::new(Point::DuringSubmission);
+    assert!(verify_inner(&fixture.forged(), &expect()).is_ok());
+
     let journal = fixture.built.journal();
     let sections = sections_of(&fixture, &journal, &fixture.built.state);
-    let checkpoint = fixture.built.checkpoint;
-
-    let honest = forge(&sections, &journal, checkpoint, &source(), destination().0);
-    assert!(verify_inner(&honest, &expect()).is_ok());
-
-    // The destination's own key signed the manifest, not the source's.
     let forged = forge(
         &sections,
         &journal,
-        checkpoint,
+        fixture.built.checkpoint,
         &destination_signer(),
         destination().0,
     );
@@ -266,44 +324,59 @@ fn a_manifest_signed_by_another_key_is_refused() {
         verify_inner(&forged, &expect()).unwrap_err(),
         Error::ManifestSignature
     );
-}
 
-/// N-RBK-01: a package that stops short of the head the verifier knows.
-#[test]
-fn a_package_behind_the_known_head_is_refused() {
-    let full = Fixture::new(Point::DuringSubmission);
-    let known = open_as_destination(&full.seal()).unwrap().manifest.head;
-
-    // The same journal without the lease transfer: valid in itself.
-    let mut short = Fixture::new(Point::DuringSubmission);
-    short.built.entries.pop();
-    let journal = short.built.journal();
-    let sections = sections_of(&short, &journal, &short.built.state);
+    // A manifest whose signature does not verify is refused at step 3, even
+    // if the journal is also broken: the order of the steps is kept.
+    let mut broken = sections.clone();
+    broken[1].1 = format::encode_byte_list(&journal[..journal.len() - 1]);
     let inner = forge(
-        &sections,
+        &broken,
         &journal,
-        short.built.checkpoint,
+        fixture.built.checkpoint,
         &source(),
         destination().0,
     );
+    let parts = format::decode_inner(&inner).unwrap();
+    let mut manifest = parts.signed_manifest.to_vec();
+    let last = manifest.len() - 1;
+    manifest[last] ^= 1;
+    let sections: Vec<&[u8]> = parts.sections.clone();
+    let tampered = format::encode_inner(&manifest, &sections);
+    assert_eq!(
+        verify_inner(&tampered, &expect()).unwrap_err(),
+        Error::ManifestSignature
+    );
+}
+
+/// N-RBK-01: a package that stops short of the head the verifier knows
+/// from the lease authority, or whose journal is cut under its manifest.
+#[test]
+fn n_rbk_01_a_package_behind_the_known_head_is_refused() {
+    let full = Fixture::new(Point::DuringSubmission);
+    let known = open_as_destination(&full.seal()).unwrap().manifest.head;
     let as_known = Expect {
         known: Some(known),
         ..expect()
     };
+    assert!(verify_inner(&full.forged(), &as_known).is_ok());
+
+    // The same journal without the lease transfer: valid in itself.
+    let mut short = Fixture::new(Point::DuringSubmission);
+    short.built.entries.pop();
+    let inner = short.forged();
     assert!(verify_inner(&inner, &expect()).is_ok());
     assert_eq!(
         verify_inner(&inner, &as_known).unwrap_err(),
-        Error::StaleHead
+        Error::HeadMismatch
     );
 
     // A journal cut from the end under the original manifest.
-    let honest_journal = full.built.journal();
-    let honest = sections_of(&full, &honest_journal, &full.built.state);
-    let mut cut = honest.clone();
-    cut[1].1 = format::encode_byte_list(&honest_journal[..honest_journal.len() - 1]);
+    let journal = full.built.journal();
+    let mut cut = sections_of(&full, &journal, &full.built.state);
+    cut[1].1 = format::encode_byte_list(&journal[..journal.len() - 1]);
     let inner = forge(
         &cut,
-        &honest_journal,
+        &journal,
         full.built.checkpoint,
         &source(),
         destination().0,
@@ -314,16 +387,17 @@ fn a_package_behind_the_known_head_is_refused() {
     ));
 }
 
-/// N-TAM-07 and N-TAM-09: a state that is not the one the checkpoint
-/// names is refused, even if it keeps every integrity rule.
+/// N-TAM-07: a validly encoded state from another journal position, under a
+/// checkpoint that names another state.
 #[test]
-fn a_state_the_checkpoint_does_not_name_is_refused() {
+fn n_tam_07_a_state_the_checkpoint_does_not_name_is_refused() {
     let fixture = Fixture::new(Point::DuringSubmission);
+    assert!(verify_inner(&fixture.forged(), &expect()).is_ok());
+
     let journal = fixture.built.journal();
     let other = example_state(Point::AwaitingApproval).to_bytes();
-    let sections = sections_of(&fixture, &journal, &other);
     let inner = forge(
-        &sections,
+        &sections_of(&fixture, &journal, &other),
         &journal,
         fixture.built.checkpoint,
         &source(),
@@ -343,20 +417,50 @@ fn a_state_the_checkpoint_does_not_name_is_refused() {
     );
 }
 
+/// N-TAM-09: a state that leaves out a settled effect keeps every
+/// integrity rule; the checkpoint, which names the state as it was, refuses
+/// it.
+#[test]
+fn n_tam_09_a_rewritten_state_is_refused_by_the_checkpoint() {
+    let fixture = Fixture::new(Point::Completed);
+    assert!(verify_inner(&fixture.forged(), &expect()).is_ok());
+
+    let mut rewritten = example_state(Point::Completed);
+    rewritten.transactions.effects.remove(2);
+    rewritten
+        .check()
+        .expect("the rewritten state keeps the integrity rules");
+    let journal = fixture.built.journal();
+    let inner = forge(
+        &sections_of(&fixture, &journal, &rewritten.to_bytes()),
+        &journal,
+        fixture.built.checkpoint,
+        &source(),
+        destination().0,
+    );
+    assert_eq!(
+        verify_inner(&inner, &expect()).unwrap_err(),
+        Error::Checkpoint
+    );
+}
+
 /// A state the checkpoint names that does not agree with the journal: the
 /// announced submission is left out, so a resumed runtime would submit
 /// again (PAS-0001, section 6, rule 2).
 #[test]
 fn a_state_that_hides_an_open_intent_is_refused() {
+    assert!(Fixture::new(Point::DuringSubmission).seal_with(&[]).is_ok());
+
     let mut state = example_state(Point::DuringSubmission);
     state.transactions.effects.pop();
     state.execution.plan[3].status = pas_model::task::StepStatus::Pending;
     state.execution.approvals[0].used_by = None;
     state.check().unwrap();
-    let fixture = Fixture {
-        built: build(Point::DuringSubmission, state.to_bytes(), true),
-        artefacts: vec![(sha256(PDF), PDF.to_vec())],
-    };
+    let fixture = Fixture::with_state(Point::DuringSubmission, state.to_bytes());
+    assert_eq!(
+        verify_inner(&fixture.forged(), &expect()).unwrap_err(),
+        Error::Agreement(2)
+    );
     assert_eq!(
         fixture.seal_with(&[]).unwrap_err(),
         seal::Error::Invalid(Error::Agreement(2))
@@ -366,12 +470,15 @@ fn a_state_that_hides_an_open_intent_is_refused() {
 /// N-CRED-01: bound state has no member in the schema; a state with one is
 /// not a state, even under a checkpoint that names it.
 #[test]
-fn a_state_with_a_member_for_bound_state_is_refused() {
+fn n_cred_01_a_state_with_a_member_for_bound_state_is_refused() {
     let honest = example_state(Point::DuringSubmission).to_bytes();
+    let fixture = Fixture::with_state(Point::DuringSubmission, honest.clone());
+    assert!(verify_inner(&fixture.forged(), &expect()).is_ok());
+
     // The state is a map of twelve members (0 to 11). Add a thirteenth, an
     // API key, at key 12.
     assert_eq!(honest[0], 0xac);
-    let mut bound = honest.clone();
+    let mut bound = honest;
     bound[0] = 0xad;
     bound.push(0x0c);
     let secret = b"sk-live-0123456789";
@@ -379,21 +486,9 @@ fn a_state_with_a_member_for_bound_state_is_refused() {
     bound.extend_from_slice(secret);
     pas_cbor::validate(&bound).expect("still deterministic CBOR");
 
-    let fixture = Fixture {
-        built: build(Point::DuringSubmission, bound, true),
-        artefacts: vec![(sha256(PDF), PDF.to_vec())],
-    };
-    let journal = fixture.built.journal();
-    let sections = sections_of(&fixture, &journal, &fixture.built.state);
-    let inner = forge(
-        &sections,
-        &journal,
-        fixture.built.checkpoint,
-        &source(),
-        destination().0,
-    );
+    let fixture = Fixture::with_state(Point::DuringSubmission, bound);
     assert_eq!(
-        verify_inner(&inner, &expect()).unwrap_err(),
+        verify_inner(&fixture.forged(), &expect()).unwrap_err(),
         Error::State(None)
     );
     assert_eq!(
@@ -404,34 +499,26 @@ fn a_state_with_a_member_for_bound_state_is_refused() {
 
 /// N-PRIV-08: a write effect without a grant is not a valid state.
 #[test]
-fn a_state_with_an_unauthorised_write_is_refused() {
+fn n_priv_08_a_state_with_an_unauthorised_write_is_refused() {
+    assert!(verify_inner(&Fixture::new(Point::DuringSubmission).forged(), &expect()).is_ok());
+
     let mut state = example_state(Point::DuringSubmission);
     state.execution.approvals[0].call.grant = None;
     state.transactions.effects[2].grant = None;
     state.transactions.effects[2].call = state.execution.approvals[0].call.digest();
-    let fixture = Fixture {
-        built: build(Point::DuringSubmission, state.to_bytes(), true),
-        artefacts: vec![(sha256(PDF), PDF.to_vec())],
-    };
-    let journal = fixture.built.journal();
-    let sections = sections_of(&fixture, &journal, &fixture.built.state);
-    let inner = forge(
-        &sections,
-        &journal,
-        fixture.built.checkpoint,
-        &source(),
-        destination().0,
-    );
+    let fixture = Fixture::with_state(Point::DuringSubmission, state.to_bytes());
     assert_eq!(
-        verify_inner(&inner, &expect()).unwrap_err(),
+        verify_inner(&fixture.forged(), &expect()).unwrap_err(),
         Error::State(Some(IntegrityRule::EffectAuthority))
     );
 }
 
-/// N-RBK-04: an artefact the state names is missing, or an artefact it
-/// does not name is added.
+/// N-RBK-04: an artefact the state names is missing, or one it does not
+/// name is added, or its content is substituted.
 #[test]
-fn artefacts_must_be_exactly_the_named_ones() {
+fn n_rbk_04_artefacts_must_be_exactly_the_named_ones() {
+    assert!(Fixture::new(Point::DuringSubmission).seal_with(&[]).is_ok());
+
     let mut missing = Fixture::new(Point::DuringSubmission);
     missing.artefacts.clear();
     assert_eq!(
@@ -456,28 +543,13 @@ fn artefacts_must_be_exactly_the_named_ones() {
     );
 }
 
-/// N-CRED-05: an extension, such as a database backup, is carried and not
-/// read. What it holds does not become state.
-#[test]
-fn an_extension_is_carried_and_not_read_as_state() {
-    let fixture = Fixture::new(Point::DuringSubmission);
-    let backup = b"stoolap directory archive with sk-live-0123456789 inside".to_vec();
-    let package = fixture
-        .seal_with(&[("db-backup.stoolap", &backup)])
-        .unwrap();
-    let verified = open_as_destination(&package).unwrap();
-    assert_eq!(
-        verified.extensions,
-        vec![("db-backup.stoolap".to_string(), backup)]
-    );
-    assert_eq!(verified.state.to_bytes(), fixture.built.state);
-}
-
 /// The verifier's trust anchor, not the package, decides whose journal it
 /// is.
 #[test]
 fn a_package_of_another_agent_is_refused() {
     let package = Fixture::new(Point::DuringSubmission).seal();
+    assert!(open_as_destination(&package).is_ok());
+
     let mut other = expect();
     other.genesis = pas_journal::chain::Position::genesis(
         pas_model::AgentId([0x43; 32]),
@@ -488,10 +560,4 @@ fn a_package_of_another_agent_is_refused() {
         open(&package, &destination().1, &other).unwrap_err(),
         Error::WrongAgent
     );
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
 }

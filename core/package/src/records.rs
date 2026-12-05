@@ -72,6 +72,11 @@ pub fn decode(sealed: &Sealed<'_>) -> Result<Decoded, NotModelContent> {
         },
         Body::MemoryFact(content) => Decoded::Fact(decode_strict(content).map_err(fail)?),
         Body::Grant(content) => Decoded::Grant(decode_strict(content).map_err(fail)?),
+        // Later entries follow a model schema this implementation does not
+        // read.
+        Body::SchemaDeclaration { model } if model != u64::from(pas_model::SCHEMA_VERSION) => {
+            return Err(NotModelContent);
+        }
         Body::LeaseTransfer { .. } | Body::Checkpoint { .. } | Body::SchemaDeclaration { .. } => {
             Decoded::Other
         }

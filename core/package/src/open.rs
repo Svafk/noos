@@ -1,4 +1,4 @@
-//! Opening and verifying a package, in the order of PAS-0002, section 6.
+//! Opening and verifying a package, in the order of PAS-0002, section 7.
 //!
 //! Verification decides only whether the bytes are acceptable. It calls no
 //! model and no tool, and it returns content only once every step has
@@ -81,7 +81,7 @@ impl Store for Entries<'_> {
 }
 
 /// Why a package was refused. The variants name the step of PAS-0002,
-/// section 6, at which it failed, and carry no content of the package.
+/// section 7, at which it failed, and carry no content of the package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     /// Step 1: the outer envelope is not of this format.
@@ -100,8 +100,9 @@ pub enum Error {
     NotForMe,
     /// Step 3: the manifest names another agent or another genesis.
     WrongAgent,
-    /// Step 3: the package's head is not the position the verifier knows.
-    StaleHead,
+    /// Step 3: the package's head is not the position the verifier knows,
+    /// behind it or ahead of it.
+    HeadMismatch,
     /// Step 4: the sections are not the ones the manifest lists, or not in
     /// order, or a required one is missing.
     Sections,
@@ -112,7 +113,8 @@ pub enum Error {
     Journal(journal::Error<EntryTooLong>),
     /// Step 5: the journal is empty.
     EmptyJournal,
-    /// Step 6: the manifest is not signed by the writer of the last entry.
+    /// Step 3: the manifest's signature does not verify against the key it
+    /// names. Step 6: that key is not the writer of the last entry.
     ManifestSignature,
     /// Step 7: the content of the journal entry at this sequence number is
     /// not a value of the state model.
@@ -142,7 +144,7 @@ impl fmt::Display for Error {
             Self::Manifest(_) => f.write_str("manifest is not of this format"),
             Self::NotForMe => f.write_str("package is sealed for another destination"),
             Self::WrongAgent => f.write_str("package is of another agent or genesis"),
-            Self::StaleHead => f.write_str("package head is not the known position"),
+            Self::HeadMismatch => f.write_str("package head is not the known position"),
             Self::Sections => f.write_str("sections do not match the manifest"),
             Self::Section(kind) => write!(f, "section {kind:?} does not match the manifest"),
             Self::Journal(error) => write!(f, "journal: {error}"),
@@ -220,13 +222,13 @@ pub fn open(bytes: &[u8], secret: &[u8; 32], expect: &Expect) -> Result<Verified
     verify_inner(&inner, expect)
 }
 
-/// Verifies a decrypted inner file, steps 2 to 11 of PAS-0002, section 6.
+/// Verifies a decrypted inner file, steps 2 to 11 of PAS-0002, section 7.
 pub fn verify_inner(bytes: &[u8], expect: &Expect) -> Result<Verified, Error> {
     // 2. The inner file.
     let inner = format::decode_inner(bytes).map_err(Error::Inner)?;
 
-    // 3. The manifest, before its signature is known to be good: only what
-    //    is needed to decide whether to go on.
+    // 3. The manifest: its members, then its signature by the key it names.
+    //    Whether that key wrote the last entry is step 6.
     let unverified = Unverified::parse(inner.signed_manifest).map_err(Error::ManifestEnvelope)?;
     let manifest_payload = unverified_payload(inner.signed_manifest)?;
     let manifest = format::decode_manifest(manifest_payload).map_err(Error::Manifest)?;
@@ -242,8 +244,12 @@ pub fn verify_inner(bytes: &[u8], expect: &Expect) -> Result<Verified, Error> {
         return Err(Error::WrongAgent);
     }
     if expect.known.is_some_and(|known| known != manifest.head) {
-        return Err(Error::StaleHead);
+        return Err(Error::HeadMismatch);
     }
+    let manifest_signer = *unverified.claimed_signer();
+    unverified
+        .verify(CONTEXT_MANIFEST, &manifest_signer)
+        .map_err(|_| Error::ManifestSignature)?;
 
     // 4. The sections.
     if inner.sections.len() != manifest.sections.len()
@@ -285,29 +291,32 @@ pub fn verify_inner(bytes: &[u8], expect: &Expect) -> Result<Verified, Error> {
         }));
     }
 
-    // 6. The manifest signature, by the writer of the last entry. 7. The
-    //    content of every entry.
     let mut position = genesis;
-    let mut decoded = Vec::with_capacity(entries.len());
-    let mut last_writer = genesis.writer;
-    let mut checkpoint_names = None;
+    let mut sealed_entries = Vec::with_capacity(entries.len());
     for (seq, bytes) in (0u64..).zip(&entries) {
-        let sealed = position
-            .accept(bytes)
-            .map_err(|error| Error::Journal(journal::Error::Chain { seq, error }))?;
-        last_writer = sealed.writer;
+        sealed_entries.push(
+            position
+                .accept(bytes)
+                .map_err(|error| Error::Journal(journal::Error::Chain { seq, error }))?,
+        );
+    }
+
+    // 6. The manifest was signed by the writer of the last entry.
+    if sealed_entries.last().map(|sealed| sealed.writer) != Some(manifest_signer) {
+        return Err(Error::ManifestSignature);
+    }
+
+    // 7. The content of every entry, then the state.
+    let mut decoded = Vec::with_capacity(entries.len());
+    let mut checkpoint_names = None;
+    for (seq, sealed) in (0u64..).zip(&sealed_entries) {
         if seq == manifest.checkpoint
             && let Body::Checkpoint { state } = sealed.entry.body
         {
             checkpoint_names = Some(state);
         }
-        decoded.push(records::decode(&sealed).map_err(|_| Error::Content(seq))?);
+        decoded.push(records::decode(sealed).map_err(|_| Error::Content(seq))?);
     }
-    unverified
-        .verify(CONTEXT_MANIFEST, &last_writer)
-        .map_err(|_| Error::ManifestSignature)?;
-
-    // 7. The state.
     let state = State::from_bytes(state_bytes).map_err(|error| {
         Error::State(match error {
             StateError::Invalid(rule) => Some(rule),
