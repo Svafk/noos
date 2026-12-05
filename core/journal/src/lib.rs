@@ -4,19 +4,34 @@
 //! single-writer, signed, hash-linked, append-only log. This crate is
 //! `no_std`, does not allocate, and reaches storage only through a trait.
 //!
-//! What exists so far is the encoding layer, specified in
-//! `specification/journal.md`:
+//! It implements `specification/journal.md`:
 //!
 //! - [`cbor`]: the deterministic CBOR subset in which everything that is
 //!   hashed or signed is encoded (the `pas-cbor` crate, re-exported);
 //! - [`envelope`]: the signature envelope, a restricted profile of
-//!   `COSE_Sign1` with Ed25519.
+//!   `COSE_Sign1` with Ed25519;
+//! - [`entry`]: the common header and the eight kinds of entry;
+//! - [`chain`]: the rule by which one signed entry continues a journal;
+//! - [`store`]: the storage trait, and a fixed-capacity store in memory;
+//! - [`journal`]: verifying a stored journal and appending to it.
 //!
-//! Entry types, the hash chain and the storage trait are not implemented
-//! yet.
+//! With the `std` feature, `dump` exports verified entries as JSON Lines
+//! for reading. The export is not normative.
+//!
+//! The rules of ownership (lease, fencing, fork) build on the lease
+//! transfer entry and are not implemented here yet.
 
 #![no_std]
 
+#[cfg(feature = "std")]
+extern crate std;
+
+pub mod chain;
+#[cfg(feature = "std")]
+pub mod dump;
+pub mod entry;
 pub mod envelope;
+pub mod journal;
+pub mod store;
 
 pub use pas_cbor as cbor;

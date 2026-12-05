@@ -7,7 +7,8 @@ PAS specification drafts and recorded decisions.
 | `scope.md` | Scope statement and glossary | Draft |
 | `decisions.md` | Recorded design decisions | K2 (encoding of the signed core) |
 <<<<<<< HEAD
-| `journal.md` | Journal: encoding of signed objects and signature envelope | Draft, incomplete |
+| `journal.md` | Journal: encoding, signature envelope, entries, chain, storage | Draft |
+| `vectors/journal/` | Test vectors for `journal.md` | Draft |
 | `PAS-0001.md` | State model | Planned |
 =======
 | `PAS-0001.md` | State model | Draft, schema version 1 |

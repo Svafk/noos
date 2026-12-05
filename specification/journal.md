@@ -1,9 +1,10 @@
-# PAS journal: encoding and signature envelope
+# PAS journal
 
 Status: draft. This document grows with the reference implementation in
-`core/journal` and is not stable. It currently covers the encoding of signed
-objects and the signature envelope. The structure of journal entries, the
-hash chain and the entry types will be added as they are implemented.
+`core/journal` and is not stable. It covers the encoding of signed objects,
+the signature envelope, the journal entries, the hash chain and what is
+required of storage. The rules of ownership that build on the lease transfer
+entry are not part of it yet.
 
 The key words MUST, MUST NOT, SHOULD and MAY are to be interpreted as
 described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119.html).
@@ -188,13 +189,225 @@ The hash of a signed object is the SHA-256 digest
 complete bytes, signature included. This is the value by which one journal
 entry refers to another.
 
-## 4. Open points
+## 4. Journal entries
+
+A journal entry is a signed object (section 3) under the context label
+`pas.journal.entry.v0`. Its payload is a map with exactly the eight fields
+below. The schema is closed: a payload with a missing field, an additional
+field, or a field of another type MUST be rejected.
+
+```cddl
+entry = {
+  0 => 0,          ; format version
+  1 => agent-id,   ; journal: the agent the journal belongs to
+  2 => uint,       ; seq: position in the journal, starting at 0
+  3 => digest,     ; prev: hash (section 3.4) of the preceding signed entry
+  4 => uint,       ; epoch: the ownership epoch the entry was written in
+  5 => uint,       ; at: the writer's clock, milliseconds since
+                   ;     1970-01-01T00:00:00Z
+  6 => uint,       ; kind
+  7 => any         ; body, determined by kind (section 4.1)
+}
+
+agent-id = bstr .size 32
+digest   = bstr .size 32
+```
+
+- An entry of a format version other than 0 is rejected by an implementation
+  of this version.
+- The first entry of a journal has `seq` 0 and a `prev` of 32 zero bytes. An
+  entry with any other `seq` MUST NOT have a `prev` of 32 zero bytes, and an
+  entry with `seq` 0 MUST NOT have any other `prev`.
+- `at` is informational. The order of a journal is its sequence; `at` MUST
+  NOT be used to order entries or to decide between writers.
+
+### 4.1 Kinds and bodies
+
+| `kind` | Entry | Body |
+| --- | --- | --- |
+| 0 | Message | `content` |
+| 1 | Action intent | `{0 => idempotency-key, 1 => effect-class, 2 => content}` |
+| 2 | Action result | `{0 => idempotency-key, 1 => uint, 2 => digest, 3 => content}` |
+| 3 | Memory fact | `content` |
+| 4 | Grant | `content` |
+| 5 | Lease transfer | `{0 => bstr .size 32, 1 => uint}` |
+| 6 | Checkpoint | `{0 => digest}` |
+| 7 | Schema declaration | `{0 => uint}` |
+
+```cddl
+idempotency-key = bstr .size 16
+effect-class    = 0 / 1 / 2 / 3   ; pure read, idempotent, compensable,
+                                  ; at most once
+content         = any             ; defined by the state model
+```
+
+An entry with any other `kind` MUST be rejected.
+
+`content` is a value of the state model (PAS-0001): a message, a tool call,
+a tool result, a memory fact or a grant. The journal carries it as one data
+item encoded by the rules of section 2 and does not interpret it. Whether it
+is a valid value of the model is checked by the layer that uses it.
+
+What the journal itself acts on is in the frame, not in the content:
+
+- **Action intent.** Every tool call is recorded as an intent before the
+  call is made. The intent carries the idempotency key under which the
+  effect is attempted and the declared effect class of the tool; neither is
+  optional, and an intent without them, or with an effect class outside the
+  four defined values, MUST be rejected. A retry of the same effect carries
+  the same key.
+- **Action result.** Field 0 is the idempotency key of the intent the result
+  answers, field 1 is the `seq` of that intent, which MUST be lower than
+  the `seq` of the result, and field 2 is the hash (section 3.4) of the
+  signed bytes of that intent. Section 5.4 states how a result is matched to
+  its intent.
+- **Lease transfer.** Field 0 is the public key of the next writer and
+  field 1 is the epoch the next writer writes in, which MUST be greater than
+  the `epoch` of the entry. The rules of ownership that build on this entry
+  are specified with the lease.
+- **Checkpoint.** Field 0 is the hash of the encoded state as of this entry.
+- **Schema declaration.** Field 0 is the schema version of the state model
+  that the content of later entries follows.
+
+## 5. The chain
+
+### 5.1 Position
+
+A position is the point at which the next entry of a journal attaches. It
+consists of:
+
+- `journal`: the agent the journal belongs to;
+- `seq`: the sequence number of the next entry, which is the number of
+  entries so far;
+- `prev`: the hash of the last entry, or 32 zero bytes if there is none;
+- `epoch`: the current epoch;
+- `writer`: the public key of the writer of the current epoch.
+
+The genesis position of a journal has `seq` 0 and a `prev` of 32 zero bytes.
+Its `journal`, `writer` and `epoch` are the trust anchor of the journal: a
+verifier learns them from outside the journal.
+
+### 5.2 Accepting an entry
+
+A signed entry continues a journal at a position if all of the following
+hold. A verifier MUST check all of them and reject the entry otherwise.
+
+1. The signed bytes are at most 65536 bytes long.
+2. The bytes verify as a signed object under `pas.journal.entry.v0` against
+   the `writer` of the position (section 3.3), and the payload is an entry
+   (section 4).
+3. The `journal` of the entry is equal to the `journal` of the position.
+4. The `seq` of the entry is equal to the `seq` of the position.
+5. The `prev` of the entry is equal to the `prev` of the position.
+6. The `epoch` of the entry is equal to the `epoch` of the position.
+
+The position after the entry has `seq` increased by one and `prev` equal to
+the hash of the signed bytes of the entry. If the entry is a lease transfer,
+`writer` and `epoch` become the values in its body; otherwise they are
+unchanged.
+
+It follows that a journal has one writer at a time: after a lease transfer,
+no entry signed by the previous writer continues the journal, whatever epoch
+it claims.
+
+### 5.3 Verifying a journal
+
+A stored journal is valid if its entries, taken in the order of storage, are
+accepted one after another starting from the genesis position. This rejects
+a journal in which an entry was modified, replaced, removed from the start
+or the middle, repeated, or moved.
+
+Removing entries from the end leaves a valid shorter journal. A verifier
+detects this, and a journal that was rolled back and continued differently,
+only against a position it knows from somewhere other than the stored
+journal, such as a lease or its own record of the last run:
+
+- if the journal ends before the `seq` of the known position, it is
+  rejected as truncated;
+- if the position the journal reaches at that `seq` is not equal to the
+  known position, it is rejected as diverged.
+
+A verifier that has no such position MUST NOT treat the end of a stored
+journal as the end of the agent's history.
+
+### 5.4 Intents and results
+
+In a valid journal every action result answers exactly one action intent,
+and an intent is answered at most once. For a result at sequence number `r`
+that names the intent `i` with hash `h` and idempotency key `k`, a verifier
+MUST check that:
+
+1. the entry at `i` has the hash `h`, is an action intent, and has the
+   idempotency key `k`;
+2. no entry between `i` and `r` is an action result that names `i`.
+
+A journal that contains a result failing either check MUST be rejected, even
+though each of its entries is validly signed and linked.
+
+An intent without a result is valid: it is an effect whose outcome is not
+known, which is what a migration can leave behind. Which intents are open is
+therefore a function of the journal alone, and two implementations derive
+the same set from the same journal.
+
+A retry of an effect is a new intent with the same idempotency key, and has
+its own result.
+
+Because the result carries the hash of its intent, the check needs no state
+beyond the stored entries: the intent is authenticated by that hash, and the
+entries between the two are authenticated by their links, from the intent
+up to the `prev` of the result. An implementation that keeps the set of
+open intents in memory may check the same rules from that set.
+
+### 5.5 Writing
+
+- Only the holder of the private key of the current `writer` appends. An
+  implementation MUST refuse to append with any other key.
+- An entry is appended only if it would be accepted at the current position
+  and, for an action result, only if it satisfies section 5.4.
+- An action intent MUST be durably appended before the action is taken.
+
+### 5.6 Storage
+
+Storage holds the signed bytes of each entry by sequence number and returns
+them unchanged. It MUST refuse to store an entry at any sequence number
+other than the number of entries it holds, so that no entry is overwritten
+and no gap is left. Storage is not trusted: whatever it returns is verified
+as above.
+
+Storage may keep fields derived from an entry (its kind, epoch, idempotency
+key and hash) for lookup. They carry no authority. The logical content of a
+journal is the sequence of its signed bytes, and two storage engines that
+hold the same journal hold the same bytes.
+
+## 6. Test vectors and readable export
+
+Test vectors are in [`vectors/journal`](vectors/journal/README.md): a valid
+journal with one entry of every kind and a lease transfer, and entries that
+must be rejected, each with the rule it breaks.
+
+A journal can be exported as JSON Lines for reading and debugging, one
+object per entry. The export is not normative. It is never signed or hashed,
+and an implementation MUST NOT accept it in place of the signed bytes.
+
+## 7. Open points
+
+- The check of section 5.4 reads every entry between an intent and its
+  result. A journal in which many intents stay open for a long time is
+  verified in more than linear time by an implementation that keeps no
+  table of open intents. No bound is specified yet.
+- The test vectors cover single entries. Journals that are invalid as a
+  whole (a result without its intent, a second result) are covered by the
+  tests of the reference implementation and are not published as vectors
+  yet.
+- Verification from a checkpoint instead of from genesis is not specified
+  yet.
 
 - Ed25519 implementations differ on some edge cases that only the holder of
   the signing key can produce, such as a non-canonical encoding of the point
   `R`. Section 3.3 does not yet fix the behaviour for all of them. They will
   be settled, with test vectors, before two independent implementations are
   compared.
-- Test vectors for sections 2 and 3 are not published yet.
+- The test vectors were generated by the reference implementation and have
+  not been checked by a second implementation.
 - Adding a second signature or hash algorithm would change the protected
   header and requires a new version of this profile.

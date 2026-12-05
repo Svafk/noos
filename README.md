@@ -63,8 +63,8 @@ The repository is a Rust workspace. Any directory under `core/`, `storage/`,
 
 | Path | Content | State |
 | --- | --- | --- |
-| `specification/` | PAS specification drafts and recorded decisions | Scope statement (`scope.md`), decisions (`decisions.md`), journal encoding draft (`journal.md`), state model draft (`PAS-0001.md`) |
-| `core/` | Reference implementation in Rust (`no_std`-compatible core) | `core/cbor` (`pas-cbor`): deterministic CBOR codec; `core/journal` (`pas-journal`): signature envelope; `core/model` (`pas-model`): state model |
+| `specification/` | PAS specification drafts and recorded decisions | Scope statement (`scope.md`), decisions (`decisions.md`), journal draft with test vectors (`journal.md`), state model draft (`PAS-0001.md`) |
+| `core/` | Reference implementation in Rust (`no_std`-compatible core) | `core/cbor` (`pas-cbor`): deterministic CBOR codec; `core/journal` (`pas-journal`): signed, hash-linked journal and storage trait; `core/model` (`pas-model`): state model |
 | `storage/` | Storage adapters, one crate per engine | Empty |
 | `adapters/` | Runtime adapters, one crate per agent runtime | Empty |
 | `conformance/` | Conformance and negative test suite | Negative case catalogue (`catalog.md`); no tests yet |

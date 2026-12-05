@@ -718,7 +718,10 @@ name = "pas-journal"
 version = "0.0.0"
 dependencies = [
  "ed25519-dalek",
+ "minicbor",
  "pas-cbor",
+ "pas-journal",
+ "pas-model",
  "sha2 0.11.3",
 ]
 

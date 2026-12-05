@@ -71,6 +71,8 @@ pub enum Error {
     InvalidKey,
     /// The signature does not verify.
     BadSignature,
+    /// The object does not have the hash by which it was named.
+    DigestMismatch,
     /// The signer failed to produce a signature.
     Signer,
     /// The output buffer is too small.
@@ -88,6 +90,7 @@ impl core::fmt::Display for Error {
             Self::WrongSigner => f.write_str("signed by an unexpected key"),
             Self::InvalidKey => f.write_str("invalid public key"),
             Self::BadSignature => f.write_str("signature does not verify"),
+            Self::DigestMismatch => f.write_str("object does not have the expected hash"),
             Self::Signer => f.write_str("signer failed"),
             Self::BufferFull => f.write_str("output buffer too small"),
         }
@@ -275,6 +278,23 @@ impl<'a> Unverified<'a> {
     /// unauthenticated until [`Unverified::verify`] succeeds.
     pub fn claimed_signer(&self) -> &'a [u8; KEY_LEN] {
         self.signer
+    }
+
+    /// Accepts the object because its hash is `expected`, without checking
+    /// the signature.
+    ///
+    /// This is sound only if `expected` is itself taken from a verified
+    /// object, which then vouches for these bytes: a signed object that
+    /// names another by its hash authenticates it.
+    pub fn verify_by_digest(self, expected: &[u8; DIGEST_LEN]) -> Result<Verified<'a>, Error> {
+        if digest(self.bytes) != *expected {
+            return Err(Error::DigestMismatch);
+        }
+        Ok(Verified {
+            bytes: self.bytes,
+            signer: self.signer,
+            payload: self.payload,
+        })
     }
 
     /// Verifies the signature against `expected_signer` under `context`.

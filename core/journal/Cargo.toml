@@ -6,10 +6,27 @@ edition.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The readable JSON Lines export and the dump tool. The journal itself needs
+# neither `std` nor an allocator.
+std = []
+
+[[bin]]
+name = "pas-journal-dump"
+required-features = ["std"]
+
 [dependencies]
 pas-cbor = { path = "../cbor" }
+pas-model = { path = "../model", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
+
+[dev-dependencies]
+# The tests cover the export, which is behind the `std` feature.
+pas-journal = { path = ".", features = ["std"] }
+# Only to check this crate's effect class codes against the state model's
+# own codec.
+minicbor = { version = "2.3.1", default-features = false }
 
 [lints]
 workspace = true
