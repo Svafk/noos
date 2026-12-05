@@ -1,7 +1,8 @@
-//! Intents and results: a result answers an intent with the same key, and
-//! an intent is answered at most once. The writer refuses to append a
-//! result that breaks this, and a reader rejects a journal that contains
-//! one, even if every entry in it is validly signed and linked.
+//! Intents and results: a result answers the latest intent under its key,
+//! an intent is answered at most once, and no more than
+//! [`MAX_OPEN_INTENTS`] intents are open at once. The writer refuses to
+//! append an entry that breaks this, and a reader rejects a journal that
+//! contains one, even if every entry in it is validly signed and linked.
 
 use std::cell::Cell;
 
@@ -9,7 +10,9 @@ use ed25519_dalek::SigningKey;
 use pas_journal::chain::{self, MAX_ENTRY_LEN, Position};
 use pas_journal::entry::{Body, Entry, Header};
 use pas_journal::envelope::Signer;
-use pas_journal::journal::{Appended, Error, Journal, verify};
+use pas_journal::journal::{
+    Appended, Error, Journal, MAX_OPEN_INTENTS, OpenIntents, verify, verify_with,
+};
 use pas_journal::store::{Index, Store};
 use pas_model::{AgentId, Digest, EffectClass, IdempotencyKey, Timestamp};
 
@@ -303,4 +306,175 @@ fn a_store_cannot_hide_an_earlier_result() {
         })
     );
     assert!(hiding.reads_of_first_result.get() >= 2);
+}
+
+fn next_writer() -> SigningKey {
+    SigningKey::from_bytes(&[8u8; 32])
+}
+
+fn append_as<S: Store>(
+    journal: &mut Journal<S>,
+    signer: &SigningKey,
+    body: Body<'_>,
+) -> Result<Appended, Error<S::Error>> {
+    let mut scratch = [0u8; 1024];
+    let mut out = [0u8; 1024];
+    journal.append(signer, AT, body, &mut scratch, &mut out)
+}
+
+/// The common case of a migration: an intent is recorded in one epoch, the
+/// journal is handed over, and the next writer records the result. The
+/// open intent survives the handover and a reopen of the journal, and a
+/// second result is still refused.
+#[test]
+fn a_result_after_a_lease_transfer_answers_the_earlier_intent() {
+    let next = next_writer();
+    let mut journal = Journal::create(VecStore::default(), genesis()).unwrap();
+    let a = append(&mut journal, intent(KEY_A)).unwrap();
+    append(
+        &mut journal,
+        Body::LeaseTransfer {
+            to: Signer::public_key(&next),
+            epoch: 2,
+        },
+    )
+    .unwrap();
+    assert_eq!(journal.open_intents().as_slice()[0].seq, a.seq);
+
+    // The next writer opens the journal on its side.
+    let mut buffer = vec![0u8; MAX_ENTRY_LEN];
+    let mut journal = Journal::open(journal.into_store(), genesis(), None, &mut buffer).unwrap();
+    assert_eq!(journal.position().epoch, 2);
+    let open = journal.open_intents().as_slice();
+    assert_eq!(open.len(), 1);
+    assert_eq!(
+        (open[0].seq, open[0].digest, open[0].key),
+        (a.seq, a.digest, KEY_A)
+    );
+
+    append_as(&mut journal, &next, result(KEY_A, &a)).unwrap();
+    assert!(journal.open_intents().is_empty());
+    assert_eq!(
+        append_as(&mut journal, &next, result(KEY_A, &a)),
+        Err(Error::DuplicateResult { seq: 3, first: 2 })
+    );
+
+    let position = *journal.position();
+    let mut store = journal.into_store();
+    assert_eq!(check(&store), Ok(position));
+
+    // The same second result, forced into the store by the next writer, is
+    // rejected by a reader.
+    let entry = Entry {
+        header: Header {
+            journal: AGENT,
+            seq: position.seq,
+            prev: position.prev,
+            epoch: 2,
+            at: AT,
+        },
+        body: result(KEY_A, &a),
+    };
+    let mut scratch = [0u8; 1024];
+    let mut out = [0u8; 1024];
+    let length = entry.seal(&next, &mut scratch, &mut out).unwrap();
+    store.0.push(out[..length].to_vec());
+    assert_eq!(
+        check(&store),
+        Err(Error::DuplicateResult { seq: 3, first: 2 })
+    );
+}
+
+/// A retry is a new intent under the same key. It replaces the earlier
+/// intent, which can then no longer be answered: only the latest attempt
+/// counts.
+#[test]
+fn a_retry_replaces_the_earlier_intent() {
+    let mut journal = Journal::create(VecStore::default(), genesis()).unwrap();
+    let first = append(&mut journal, intent(KEY_A)).unwrap();
+    let other = append(&mut journal, intent(KEY_B)).unwrap();
+    let retry = append(&mut journal, intent(KEY_A)).unwrap();
+
+    let open: Vec<u64> = journal
+        .open_intents()
+        .as_slice()
+        .iter()
+        .map(|open| open.seq)
+        .collect();
+    assert_eq!(open, [other.seq, retry.seq]);
+
+    assert_eq!(
+        append(&mut journal, result(KEY_A, &first)),
+        Err(Error::SupersededIntent { seq: 3 })
+    );
+    append(&mut journal, result(KEY_A, &retry)).unwrap();
+    append(&mut journal, result(KEY_B, &other)).unwrap();
+    assert!(journal.open_intents().is_empty());
+
+    // A late result of the first attempt, forced into the store, is
+    // rejected by a reader.
+    let mut store = journal.into_store();
+    assert!(check(&store).is_ok());
+    force(&mut store, result(KEY_A, &first));
+    assert_eq!(check(&store), Err(Error::SupersededIntent { seq: 5 }));
+}
+
+fn numbered(index: usize) -> IdempotencyKey {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&(index as u64).to_be_bytes());
+    IdempotencyKey(key)
+}
+
+#[test]
+fn the_writer_keeps_at_most_the_limit_of_open_intents() {
+    let mut journal = Journal::create(VecStore::default(), genesis()).unwrap();
+    let mut intents = Vec::new();
+    for index in 0..MAX_OPEN_INTENTS {
+        intents.push(append(&mut journal, intent(numbered(index))).unwrap());
+    }
+    assert_eq!(journal.open_intents().len(), MAX_OPEN_INTENTS);
+
+    // One more key is refused, and nothing is stored.
+    let full = *journal.position();
+    assert_eq!(
+        append(&mut journal, intent(numbered(MAX_OPEN_INTENTS))),
+        Err(Error::TooManyOpenIntents { seq: full.seq })
+    );
+    assert_eq!(*journal.position(), full);
+
+    // A retry under an open key replaces its intent, so it fits.
+    append(&mut journal, intent(numbered(0))).unwrap();
+    assert_eq!(journal.open_intents().len(), MAX_OPEN_INTENTS);
+
+    // Answering one makes room for a new key.
+    append(&mut journal, result(numbered(1), &intents[1])).unwrap();
+    append(&mut journal, intent(numbered(MAX_OPEN_INTENTS))).unwrap();
+    assert_eq!(journal.open_intents().len(), MAX_OPEN_INTENTS);
+
+    let position = *journal.position();
+    let store = journal.into_store();
+    let mut buffer = vec![0u8; MAX_ENTRY_LEN];
+    let mut open = OpenIntents::new();
+    assert_eq!(
+        verify_with(&store, genesis(), None, &mut buffer, &mut open),
+        Ok(position)
+    );
+    assert_eq!(open.len(), MAX_OPEN_INTENTS);
+}
+
+#[test]
+fn a_reader_rejects_more_than_the_limit_of_open_intents() {
+    let mut journal = Journal::create(VecStore::default(), genesis()).unwrap();
+    for index in 0..MAX_OPEN_INTENTS {
+        append(&mut journal, intent(numbered(index))).unwrap();
+    }
+    let mut store = journal.into_store();
+    assert!(check(&store).is_ok());
+    force(&mut store, intent(numbered(MAX_OPEN_INTENTS)));
+    assert_eq!(
+        check(&store),
+        Err(Error::TooManyOpenIntents {
+            seq: MAX_OPEN_INTENTS as u64
+        })
+    );
 }

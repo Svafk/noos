@@ -265,7 +265,9 @@ What the journal itself acts on is in the frame, not in the content:
   field 1 is the epoch the next writer writes in, which MUST be greater than
   the `epoch` of the entry. The rules of ownership that build on this entry
   are specified with the lease.
-- **Checkpoint.** Field 0 is the hash of the encoded state as of this entry.
+- **Checkpoint.** Field 0 is the hash of an encoded state. PAS-0001
+  section 8 specifies which state: a checkpoint at entry `c` names the state
+  captured at entry `c` − 1.
 - **Schema declaration.** Field 0 is the schema version of the state model
   that the content of later entries follows.
 
@@ -332,38 +334,51 @@ journal as the end of the agent's history.
 
 ### 5.4 Intents and results
 
-In a valid journal every action result answers exactly one action intent,
-and an intent is answered at most once. For a result at sequence number `r`
-that names the intent `i` with hash `h` and idempotency key `k`, a verifier
-MUST check that:
+At every position a journal has a set of **open intents**. An action intent
+is open from the entry that records it until either
 
-1. the entry at `i` has the hash `h`, is an action intent, and has the
-   idempotency key `k`;
-2. no entry between `i` and `r` is an action result that names `i`.
+- an action result answers it, or
+- a later action intent under the same idempotency key replaces it.
 
-A journal that contains a result failing either check MUST be rejected, even
-though each of its entries is validly signed and linked.
+A retry of an effect is a new intent under the same idempotency key. It
+replaces the earlier intent: only the latest attempt under a key can be
+answered. This is the rule of PAS-0001 section 6, "the latest of them is the
+attempt that counts", stated for the journal. (That the intents under one
+key carry the same call is a rule of PAS-0001; the journal does not
+interpret the call.)
+
+For a result at sequence number `r` that names the intent `i` with hash `h`
+and idempotency key `k`, a verifier MUST check that `i` is open at `r` and
+that its hash is `h` and its key is `k`; the result then closes it. A
+journal that contains a result failing this check MUST be rejected, even
+though each of its entries is validly signed and linked. Such a result names
+an entry that is not an intent or has another key, an intent that already
+has a result, or an intent that a retry has replaced.
+
+At no position may more than **128** intents be open. A journal in which an
+intent would make 129 intents open MUST be rejected, and a writer MUST
+refuse to append such an intent. The bound lets every implementation keep
+the open intents in a fixed table, and verify a journal in time linear in
+its length. A runtime that reaches it reconciles open intents, by recording
+their results, before it starts new effects.
 
 An intent without a result is valid: it is an effect whose outcome is not
-known, which is what a migration can leave behind. Which intents are open is
-therefore a function of the journal alone, and two implementations derive
-the same set from the same journal.
+known, which is what a migration can leave behind. The open intents are a
+function of the journal alone, so two implementations derive the same set
+from the same journal; it is the set of keys whose latest intent has no
+result, which PAS-0001 section 6 requires the state to list.
 
-A retry of an effect is a new intent with the same idempotency key, and has
-its own result.
-
-Because the result carries the hash of its intent, the check needs no state
-beyond the stored entries: the intent is authenticated by that hash, and the
-entries between the two are authenticated by their links, from the intent
-up to the `prev` of the result. An implementation that keeps the set of
-open intents in memory may check the same rules from that set.
+The set is built from accepted entries only. A verifier does not need to
+read an entry from storage twice, and storage cannot hide an earlier result
+by returning other bytes on a later read.
 
 ### 5.5 Writing
 
 - Only the holder of the private key of the current `writer` appends. An
   implementation MUST refuse to append with any other key.
 - An entry is appended only if it would be accepted at the current position
-  and, for an action result, only if it satisfies section 5.4.
+  and, for an action intent or an action result, only if it satisfies
+  section 5.4.
 - An action intent MUST be durably appended before the action is taken.
 
 ### 5.6 Storage
@@ -373,6 +388,10 @@ them unchanged. It MUST refuse to store an entry at any sequence number
 other than the number of entries it holds, so that no entry is overwritten
 and no gap is left. Storage is not trusted: whatever it returns is verified
 as above.
+
+Storage returns an entry whole or not at all. Asked to read an entry into a
+buffer that is too small for it, storage MUST fail with an error and MUST
+NOT return part of the entry. A buffer of 65536 bytes holds any valid entry.
 
 Storage may keep fields derived from an entry (its kind, epoch, idempotency
 key and hash) for lookup. They carry no authority. The logical content of a
@@ -391,10 +410,13 @@ and an implementation MUST NOT accept it in place of the signed bytes.
 
 ## 7. Open points
 
-- The check of section 5.4 reads every entry between an intent and its
-  result. A journal in which many intents stay open for a long time is
-  verified in more than linear time by an implementation that keeps no
-  table of open intents. No bound is specified yet.
+- The bound of 128 open intents is a first choice, not a measured one. In
+  the reference implementation the table takes about 7 KB. Verifying the
+  worst journal the bound allows took about 23 µs per entry, linear in the
+  length of the journal (release build, one run on one machine, Apple M4;
+  the measurement is `core/journal/tests/scale.rs`). Before the bound, a
+  journal of 4000 entries with 2000 intents open at once took 2.1 s to
+  verify, growing with the square of its length.
 - The test vectors cover single entries. Journals that are invalid as a
   whole (a result without its intent, a second result) are covered by the
   tests of the reference implementation and are not published as vectors

@@ -57,8 +57,14 @@ pub trait Store {
     /// Copies the signed bytes of entry `seq` into `buffer` and returns
     /// them, or `None` if there is no such entry.
     ///
+    /// If `buffer` is shorter than the entry, the implementation MUST fail
+    /// with an error. It MUST NOT return part of the entry: a cut entry
+    /// would be rejected as invalid, which reports a fault of the caller as
+    /// a fault of the journal.
+    ///
     /// A buffer of [`MAX_ENTRY_LEN`](crate::chain::MAX_ENTRY_LEN) bytes
-    /// holds any entry.
+    /// holds any valid entry. An implementation MAY also fail for a stored
+    /// entry longer than that, which no verifier accepts.
     fn read<'b>(&self, seq: u64, buffer: &'b mut [u8]) -> Result<Option<&'b [u8]>, Self::Error>;
 
     /// Durably appends the signed bytes of entry `seq`.

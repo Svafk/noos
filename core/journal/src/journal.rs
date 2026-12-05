@@ -4,6 +4,12 @@
 //! [`Journal`] appends to it. Both treat the store as untrusted: every entry
 //! read from it is verified, and nothing is appended that the verification
 //! of the result would reject.
+//!
+//! Both also keep the [`OpenIntents`] of the journal: the action intents
+//! that are the latest under their idempotency key and have no result.
+//! Results are matched against this table, which is built from verified
+//! entries only, so a valid journal is verified in time linear in its
+//! length and the store is never asked twice for the same entry.
 
 use pas_model::{Digest, IdempotencyKey, Timestamp};
 
@@ -11,6 +17,121 @@ use crate::chain::{self, MAX_ENTRY_LEN, Position};
 use crate::entry::{Body, Entry, Header};
 use crate::envelope::Signer;
 use crate::store::{Index, Store};
+
+/// The largest number of open intents a journal may have at any position.
+///
+/// An intent is open from the entry that records it until a result answers
+/// it or a later intent under the same idempotency key replaces it. The
+/// bound lets every implementation keep the open intents in a fixed table.
+pub const MAX_OPEN_INTENTS: usize = 128;
+
+/// An action intent that has no result yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenIntent {
+    /// The sequence number of the intent.
+    pub seq: u64,
+    /// The hash of its signed bytes.
+    pub digest: Digest,
+    /// The idempotency key it was recorded under.
+    pub key: IdempotencyKey,
+}
+
+const NO_INTENT: OpenIntent = OpenIntent {
+    seq: 0,
+    digest: Digest([0; 32]),
+    key: IdempotencyKey([0; 16]),
+};
+
+/// The open intents of a journal, in ascending order of sequence number.
+///
+/// This is the set of effects whose outcome the journal does not record:
+/// what a runtime that resumes the agent reconciles before any new action.
+#[derive(Debug, Clone)]
+pub struct OpenIntents {
+    entries: [OpenIntent; MAX_OPEN_INTENTS],
+    len: usize,
+}
+
+impl OpenIntents {
+    /// No open intents.
+    pub const fn new() -> Self {
+        Self {
+            entries: [NO_INTENT; MAX_OPEN_INTENTS],
+            len: 0,
+        }
+    }
+
+    /// The open intents, in ascending order of sequence number.
+    pub fn as_slice(&self) -> &[OpenIntent] {
+        &self.entries[..self.len]
+    }
+
+    /// The number of open intents.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no intent is open.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The index of the intent at `seq`, if it is open.
+    fn position_of(&self, seq: u64) -> Option<usize> {
+        self.as_slice()
+            .binary_search_by_key(&seq, |open| open.seq)
+            .ok()
+    }
+
+    /// Whether `key` and `digest` are those of the open intent at `seq`.
+    fn answers(&self, seq: u64, digest: &Digest, key: &IdempotencyKey) -> bool {
+        self.position_of(seq).is_some_and(|index| {
+            self.entries[index].digest == *digest && self.entries[index].key == *key
+        })
+    }
+
+    /// Whether recording `intent` would exceed [`MAX_OPEN_INTENTS`].
+    fn would_overflow(&self, key: &IdempotencyKey) -> bool {
+        self.len == MAX_OPEN_INTENTS && !self.as_slice().iter().any(|open| open.key == *key)
+    }
+
+    /// Records an intent. An open intent under the same key is replaced:
+    /// it can no longer be answered. Fails if the table is full.
+    fn record(&mut self, intent: OpenIntent) -> Result<(), ()> {
+        if let Some(index) = self
+            .as_slice()
+            .iter()
+            .position(|open| open.key == intent.key)
+        {
+            self.remove(index);
+        }
+        if self.len == MAX_OPEN_INTENTS {
+            return Err(());
+        }
+        // Sequence numbers only grow, so the order is kept by appending.
+        self.entries[self.len] = intent;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Closes the intent at `seq`, which must be open.
+    fn answer(&mut self, seq: u64) {
+        if let Some(index) = self.position_of(seq) {
+            self.remove(index);
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.entries.copy_within(index + 1..self.len, index);
+        self.len -= 1;
+    }
+}
+
+impl Default for OpenIntents {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Why a journal was rejected, or an entry could not be appended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +179,18 @@ pub enum Error<E> {
         /// The position of the first result.
         first: u64,
     },
+    /// The action result at `seq` names an intent that a later intent under
+    /// the same idempotency key has replaced.
+    SupersededIntent {
+        /// The position of the result.
+        seq: u64,
+    },
+    /// The action intent at `seq` would leave more than
+    /// [`MAX_OPEN_INTENTS`] intents open.
+    TooManyOpenIntents {
+        /// The position of the intent.
+        seq: u64,
+    },
     /// The genesis position given is not that of an empty journal.
     NotGenesis,
     /// A journal is being created in a store that is not empty.
@@ -87,6 +220,14 @@ impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
                     "result {seq} answers an intent already answered by {first}"
                 )
             }
+            Self::SupersededIntent { seq } => write!(
+                f,
+                "result {seq} names an intent replaced by a later one under its key"
+            ),
+            Self::TooManyOpenIntents { seq } => write!(
+                f,
+                "intent {seq} leaves more than {MAX_OPEN_INTENTS} intents open"
+            ),
             Self::NotGenesis => f.write_str("not a genesis position"),
             Self::NotEmpty => f.write_str("store is not empty"),
             Self::NotWriter => f.write_str("signer is not the current writer"),
@@ -115,9 +256,22 @@ pub fn verify<S: Store + ?Sized>(
     known: Option<&Position>,
     buffer: &mut [u8],
 ) -> Result<Position, Error<S::Error>> {
+    verify_with(store, genesis, known, buffer, &mut OpenIntents::new())
+}
+
+/// Verifies like [`verify`], and leaves the open intents of the journal in
+/// `open`, whose previous contents are discarded.
+pub fn verify_with<S: Store + ?Sized>(
+    store: &S,
+    genesis: Position,
+    known: Option<&Position>,
+    buffer: &mut [u8],
+    open: &mut OpenIntents,
+) -> Result<Position, Error<S::Error>> {
     if genesis != Position::genesis(genesis.journal, genesis.writer, genesis.epoch) {
         return Err(Error::NotGenesis);
     }
+    *open = OpenIntents::new();
     let length = store.len().map_err(Error::Store)?;
     let mut position = genesis;
     loop {
@@ -139,14 +293,36 @@ pub fn verify<S: Store + ?Sized>(
         let sealed = position
             .accept(bytes)
             .map_err(|error| Error::Chain { seq, error })?;
-        if let Body::ActionResult {
-            key,
-            intent,
-            intent_digest,
-            ..
-        } = sealed.entry.body
-        {
-            check_result(store, seq, prev, key, intent, intent_digest, buffer)?;
+        match sealed.entry.body {
+            Body::ActionIntent { key, .. } => {
+                let intent = OpenIntent {
+                    seq,
+                    digest: sealed.digest,
+                    key,
+                };
+                open.record(intent)
+                    .map_err(|()| Error::TooManyOpenIntents { seq })?;
+            }
+            Body::ActionResult {
+                key,
+                intent,
+                intent_digest,
+                ..
+            } => {
+                if !open.answers(intent, &intent_digest, &key) {
+                    return Err(mismatch(
+                        store,
+                        seq,
+                        prev,
+                        key,
+                        intent,
+                        intent_digest,
+                        buffer,
+                    ));
+                }
+                open.answer(intent);
+            }
+            _ => {}
         }
     }
     if let Some(known) = known
@@ -160,17 +336,38 @@ pub fn verify<S: Store + ?Sized>(
     Ok(position)
 }
 
-/// Checks that the action result at `seq`, whose `prev` is `prev`, answers
-/// an action intent with the same key, and is the first result to do so.
+/// Explains why the action result at `seq`, which names no open intent, is
+/// rejected.
+///
+/// This runs only on the way to a rejection; the result is rejected
+/// whatever it returns. It reads the store again to tell the reasons apart,
+/// at the cost of one read and one hash per entry between the intent and
+/// the result.
+fn mismatch<S: Store + ?Sized>(
+    store: &S,
+    seq: u64,
+    prev: Digest,
+    key: IdempotencyKey,
+    intent: u64,
+    intent_digest: Digest,
+    buffer: &mut [u8],
+) -> Error<S::Error> {
+    match check_result(store, seq, prev, key, intent, intent_digest, buffer) {
+        Err(error) => error,
+        // The intent exists, has the key and no result: a later intent
+        // under the same key has replaced it.
+        Ok(()) => Error::SupersededIntent { seq },
+    }
+}
+
+/// Checks that the action result at `seq`, whose `prev` is `prev`, names an
+/// action intent with the same key, and that no earlier result names it.
 ///
 /// The intent is read from the store and accepted by the hash the result
 /// carries. The entries between the two are then walked, each linking to
 /// the one before it, and the walk must arrive at `prev`: this ties what
 /// the store returns now to the verified chain, so the store cannot hide an
 /// earlier result of the same intent.
-///
-/// The cost is one read and one hash per entry between the intent and its
-/// result.
 fn check_result<S: Store + ?Sized>(
     store: &S,
     seq: u64,
@@ -248,6 +445,7 @@ pub struct Appended {
 pub struct Journal<S> {
     store: S,
     position: Position,
+    open: OpenIntents,
 }
 
 impl<S: Store> Journal<S> {
@@ -262,6 +460,7 @@ impl<S: Store> Journal<S> {
         Ok(Self {
             store,
             position: genesis,
+            open: OpenIntents::new(),
         })
     }
 
@@ -272,8 +471,13 @@ impl<S: Store> Journal<S> {
         known: Option<&Position>,
         buffer: &mut [u8],
     ) -> Result<Self, Error<S::Error>> {
-        let position = verify(&store, genesis, known, buffer)?;
-        Ok(Self { store, position })
+        let mut open = OpenIntents::new();
+        let position = verify_with(&store, genesis, known, buffer, &mut open)?;
+        Ok(Self {
+            store,
+            position,
+            open,
+        })
     }
 
     /// The position after the last entry.
@@ -282,6 +486,12 @@ impl<S: Store> Journal<S> {
     /// later truncation detectable.
     pub fn position(&self) -> &Position {
         &self.position
+    }
+
+    /// The intents that have no result: the effects whose outcome the
+    /// journal does not record.
+    pub fn open_intents(&self) -> &OpenIntents {
+        &self.open
     }
 
     /// The store.
@@ -327,23 +537,29 @@ impl<S: Store> Journal<S> {
             },
             body,
         };
-        if let Body::ActionResult {
-            key,
-            intent,
-            intent_digest,
-            ..
-        } = body
-            && intent < seq
-        {
-            check_result(
-                &self.store,
-                seq,
-                self.position.prev,
+        match body {
+            Body::ActionIntent { key, .. } if self.open.would_overflow(&key) => {
+                return Err(Error::TooManyOpenIntents { seq });
+            }
+            // A result that names a later entry is rejected when it is
+            // sealed, below.
+            Body::ActionResult {
                 key,
                 intent,
                 intent_digest,
-                out,
-            )?;
+                ..
+            } if intent < seq && !self.open.answers(intent, &intent_digest, &key) => {
+                return Err(mismatch(
+                    &self.store,
+                    seq,
+                    self.position.prev,
+                    key,
+                    intent,
+                    intent_digest,
+                    out,
+                ));
+            }
+            _ => {}
         }
 
         let limit = out.len().min(MAX_ENTRY_LEN);
@@ -370,6 +586,14 @@ impl<S: Store> Journal<S> {
             .append(seq, &out[..len], &Index::of(&sealed))
             .map_err(Error::Store)?;
         self.position = next;
+        match body {
+            Body::ActionIntent { key, .. } => {
+                // Room was checked above, so this cannot fail.
+                let _ = self.open.record(OpenIntent { seq, digest, key });
+            }
+            Body::ActionResult { intent, .. } => self.open.answer(intent),
+            _ => {}
+        }
 
         Ok(Appended { seq, digest, len })
     }

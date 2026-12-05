@@ -14,7 +14,6 @@
 //! is not valid ends the run with an error and no output. The output is a
 //! reading aid and is not normative.
 
-use std::convert::Infallible;
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
@@ -28,25 +27,25 @@ use pas_model::AgentId;
 struct Entries(Vec<Vec<u8>>);
 
 impl Store for Entries {
-    type Error = Infallible;
+    type Error = &'static str;
 
-    fn len(&self) -> Result<u64, Infallible> {
+    fn len(&self) -> Result<u64, Self::Error> {
         Ok(self.0.len() as u64)
     }
 
-    fn read<'b>(&self, seq: u64, buffer: &'b mut [u8]) -> Result<Option<&'b [u8]>, Infallible> {
-        let entry = usize::try_from(seq).ok().and_then(|seq| self.0.get(seq));
-        // An entry longer than the buffer is cut, and is then rejected for
-        // what it is: not a signed entry.
-        Ok(entry.map(|entry| {
-            let length = entry.len().min(buffer.len());
-            buffer[..length].copy_from_slice(&entry[..length]);
-            &buffer[..length]
-        }))
+    fn read<'b>(&self, seq: u64, buffer: &'b mut [u8]) -> Result<Option<&'b [u8]>, Self::Error> {
+        let Some(entry) = usize::try_from(seq).ok().and_then(|seq| self.0.get(seq)) else {
+            return Ok(None);
+        };
+        let target = buffer
+            .get_mut(..entry.len())
+            .ok_or("entry longer than the largest valid entry")?;
+        target.copy_from_slice(entry);
+        Ok(Some(target))
     }
 
-    fn append(&mut self, _: u64, _: &[u8], _: &Index) -> Result<(), Infallible> {
-        unreachable!("the dump tool does not write")
+    fn append(&mut self, _: u64, _: &[u8], _: &Index) -> Result<(), Self::Error> {
+        Err("the dump tool does not write")
     }
 }
 
@@ -85,7 +84,7 @@ fn run() -> Result<(), String> {
         entries.0.push(bytes);
     }
 
-    let mut buffer = vec![0u8; MAX_ENTRY_LEN + 1];
+    let mut buffer = vec![0u8; MAX_ENTRY_LEN];
     verify(&entries, genesis, None, &mut buffer).map_err(|error| error.to_string())?;
 
     // The journal is valid; walk it again to print it.
