@@ -282,6 +282,18 @@ fn an_effect_without_the_authority_for_it() {
     forged.capabilities.grants[1].revoked_at = Some(JournalSeq(11));
     assert_eq!(broken(&forged), IntegrityRule::EffectAuthority);
 
+    // A write under no grant at all, approved as such.
+    let mut forged = submitting();
+    forged.execution.approvals[0].call.grant = None;
+    forged.transactions.effects[2].grant = None;
+    forged.transactions.effects[2].call = forged.execution.approvals[0].call.digest();
+    assert_eq!(broken(&forged), IntegrityRule::EffectAuthority);
+
+    // A read needs none.
+    let mut reading = submitting();
+    reading.transactions.effects[0].grant = None;
+    reading.check().unwrap();
+
     // With another effect class than its tool declares.
     let mut forged = submitting();
     forged.transactions.effects[2].class = pas_model::EffectClass::PureRead;

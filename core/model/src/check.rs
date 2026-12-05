@@ -12,7 +12,7 @@ use crate::agent::PrincipalId;
 use crate::authority::{Grant, GrantId, ToolId, ToolRef};
 use crate::effect::EffectStatus;
 use crate::memory::{FactId, Origin, Source};
-use crate::primitives::{Digest, JournalSeq};
+use crate::primitives::{Digest, EffectClass, JournalSeq};
 use crate::state::{State, StateError};
 use crate::task::{Action, Constraint, Decision, Rule, Step, StepId, StepStatus};
 
@@ -38,6 +38,7 @@ pub enum IntegrityRule {
     Attenuation,
     /// Rule 8: an effect has the class of its tool, is made under a grant
     /// that covers the tool and was in force, and is not on a forbidden tool.
+    /// A pure read is the one effect that may name no grant.
     EffectAuthority,
     /// Rule 9: a started step names an open effect of that step.
     StartedStep,
@@ -348,6 +349,7 @@ impl State {
         ensure(
             effects.iter().all(|e| {
                 tool(&e.tool).is_some_and(|t| t.effect == e.class)
+                    && (e.grant.is_some() || e.class == EffectClass::PureRead)
                     && e.grant.and_then(grant).is_none_or(|g| {
                         g.tools.contains(&e.tool)
                             && g.granted_at < e.intent_at
