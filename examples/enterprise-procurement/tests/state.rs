@@ -114,6 +114,30 @@ fn a_submission_without_a_granted_approval_is_not_a_valid_state() {
 }
 
 #[test]
+fn an_approval_is_not_used_for_a_second_submission() {
+    // The same approved call, announced again under another key.
+    let mut replayed = state(Point::DuringSubmission);
+    let mut second = replayed.transactions.effects[2].clone();
+    second.key.0[15] = b'2';
+    second.intent_at = pas_model::JournalSeq(12);
+    replayed.as_of = pas_model::JournalSeq(13);
+    second.intent_at.0 = 13;
+    replayed.transactions.effects.push(second);
+    assert!(replayed.check().is_err());
+
+    // After the first attempt is known to have failed, a second is valid.
+    replayed.transactions.effects[2].status = EffectStatus::Failed {
+        at: pas_model::JournalSeq(13),
+    };
+    replayed.transactions.effects[3].intent_at.0 = 14;
+    replayed.as_of.0 = 14;
+    replayed.execution.plan[3].status = pas_model::task::StepStatus::Started {
+        effect: replayed.transactions.effects[3].key,
+    };
+    replayed.check().unwrap();
+}
+
+#[test]
 fn an_approval_does_not_cover_a_different_call() {
     // The approver approved 4,800.00 EUR. The effect names another call.
     let mut forged = state(Point::DuringSubmission);

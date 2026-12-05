@@ -9,7 +9,7 @@ use minicbor::{Decode, Decoder, Encode};
 use crate::agent::{Identity, PrincipalId, Trust};
 use crate::authority::{Capabilities, Resources, ToolId};
 use crate::codec::{StrictError, decode_strict};
-use crate::effect::Transactions;
+use crate::effect::{EffectStatus, Transactions};
 use crate::memory::{Memory, World};
 use crate::primitives::JournalSeq;
 use crate::task::{Action, Decision, Execution, Intent, Rule, StepId, StepStatus};
@@ -312,6 +312,24 @@ impl State {
                 })
             }),
             "an effect on a tool that needs approval has a granted approval of that call",
+        )?;
+
+        // An approval is used once: it covers one effect, and another only
+        // after the earlier one is known not to have happened.
+        ensure(
+            approvals.iter().all(|a| {
+                let subject = a.subject();
+                effects
+                    .iter()
+                    .filter(|e| {
+                        e.step == Some(a.step)
+                            && e.call == subject
+                            && !matches!(e.status, EffectStatus::Failed { .. })
+                    })
+                    .count()
+                    <= 1
+            }),
+            "an approval covers at most one effect that may have happened",
         )
     }
 }
