@@ -10,7 +10,7 @@ PAS specification drafts and recorded decisions.
 | `vectors/journal/` | Test vectors for `journal.md` | Draft |
 | `PAS-0001.md` | State model | Draft, schema version 1 |
 | `pas-0001.cddl` | CDDL of the state model | Draft, schema version 1 |
-| `PAS-0002.md` | Package format | Planned |
+| `PAS-0002.md` | Package format | Draft, format version 0 |
 | `PAS-0003.md` | Migration protocol | Planned |
 | `PAS-0004.md` | Conformance | Planned |
 
