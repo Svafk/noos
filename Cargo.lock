@@ -714,6 +714,15 @@ name = "pas-cbor"
 version = "0.0.0"
 
 [[package]]
+name = "pas-conformance-journal"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "pas-journal",
+ "pas-model",
+]
+
+[[package]]
 name = "pas-journal"
 version = "0.0.0"
 dependencies = [
