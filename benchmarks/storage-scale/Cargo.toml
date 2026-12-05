@@ -1,0 +1,16 @@
+[package]
+name = "pas-storage-scale"
+description = "Measures a memory table with vectors on Stoolap and SQLite at agent scale"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+stoolap = { version = "=0.5.1", default-features = false, features = ["parallel"] }
+# `bundled` compiles the SQLite that is measured, so the result does not
+# depend on the SQLite installed on the machine.
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+[lints]
+workspace = true
