@@ -269,7 +269,7 @@ Source failure modes and the cases that restate them:
 | SF2 Inconsistent Checkpoint State | N-TAM-07 |
 | SF3 External State Mismatch | N-PRIV-06, N-PRIV-07 |
 | SF4 Unbound Nondeterministic Replay | N-RPL-07, N-RPL-08 |
-| SF5 Unrecorded External Effects | N-DUP-01, N-DUP-05, N-DUP-07, N-DUP-09, N-FLT-08 |
+| SF5 Unrecorded External Effects | N-DUP-01, N-DUP-05, N-DUP-07, N-DUP-09, N-DUP-10, N-FLT-08 |
 | Action Replay | N-DUP-01, N-DUP-04 |
 | Authority Resurrection | N-PRIV-04, N-TAM-09 |
 
