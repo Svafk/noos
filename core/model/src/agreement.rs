@@ -176,8 +176,11 @@ impl State {
         }
 
         let effects = &self.transactions.effects;
-        let listed = |key: &[u8; 16]| effects.iter().find(|effect| effect.key.0 == *key);
-        attempts.iter().all(|(key, attempt)| match listed(key) {
+        let listed: BTreeMap<[u8; 16], &Effect> = effects
+            .iter()
+            .map(|effect| (effect.key.0, effect))
+            .collect();
+        attempts.iter().all(|(key, attempt)| match listed.get(key) {
             Some(effect) => self.effect_agrees(effect, attempt, journal),
             None => attempt.result.is_some(),
         }) && effects
@@ -216,7 +219,7 @@ impl State {
                     && tool_of_result(journal, at)
                         == compensation.map(|tool| (tool, ResultStatus::Succeeded))
             }
-            EffectStatus::NeedsHuman => true,
+            EffectStatus::NeedsHuman => attempt.result.is_none(),
         };
         same_call && status
     }
@@ -239,11 +242,14 @@ impl State {
         // does not hold.
         listed
             && (0u64..).zip(journal).all(|(seq, record)| match record {
-                Record::Fact(entry) => facts.iter().any(|fact| {
-                    fact.id == entry.id
-                        && (fact.recorded_at.0 == seq
-                            || fact.retired.as_ref().is_some_and(|r| r.at.0 == seq))
-                }),
+                // The facts are in ascending order of identifier.
+                Record::Fact(entry) => facts
+                    .binary_search_by_key(&entry.id, |fact| fact.id)
+                    .is_ok_and(|index| {
+                        let fact = &facts[index];
+                        fact.recorded_at.0 == seq
+                            || fact.retired.as_ref().is_some_and(|r| r.at.0 == seq)
+                    }),
                 _ => true,
             })
     }
@@ -261,11 +267,14 @@ impl State {
         });
         listed
             && (0u64..).zip(journal).all(|(seq, record)| match record {
-                Record::Grant(entry) => grants.iter().any(|grant| {
-                    grant.id == entry.id
-                        && (grant.granted_at.0 == seq
-                            || grant.revoked_at.is_some_and(|revoked| revoked.0 == seq))
-                }),
+                // The grants are in ascending order of identifier.
+                Record::Grant(entry) => grants
+                    .binary_search_by_key(&entry.id, |grant| grant.id)
+                    .is_ok_and(|index| {
+                        let grant = &grants[index];
+                        grant.granted_at.0 == seq
+                            || grant.revoked_at.is_some_and(|revoked| revoked.0 == seq)
+                    }),
                 _ => true,
             })
     }

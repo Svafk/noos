@@ -102,6 +102,14 @@ fn an_effect_that_claims_a_result_the_journal_does_not_hold() {
     stale.transactions.effects[2].status = EffectStatus::Intended;
     assert_eq!(check(&stale, &whole), Err(AgreementRule::Effects));
 
+    // Waiting for a human, where the journal holds the result. With no
+    // result it is the same as intended.
+    stale.transactions.effects[2].status = EffectStatus::NeedsHuman;
+    assert_eq!(check(&stale, &whole), Err(AgreementRule::Effects));
+    let (mut waiting, open) = submitting();
+    waiting.transactions.effects[2].status = EffectStatus::NeedsHuman;
+    assert_eq!(check(&waiting, &open), Ok(()));
+
     // Failed, where the tool reported success.
     let mut forged = state(Point::Completed);
     forged.transactions.effects[2].status = EffectStatus::Failed { at: JournalSeq(16) };
