@@ -72,13 +72,21 @@ pub fn result(key: IdempotencyKey, answered: &Appended) -> Body<'static> {
     }
 }
 
-/// The error of [`VecStore`]: an append out of sequence.
+/// The error of [`VecStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NotNext;
+pub enum StoreError {
+    /// An append out of sequence.
+    NotNext,
+    /// A read into a buffer shorter than the entry.
+    Short,
+}
 
-impl core::fmt::Display for NotNext {
+impl core::fmt::Display for StoreError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("entry is not the next in sequence")
+        f.write_str(match self {
+            Self::NotNext => "entry is not the next in sequence",
+            Self::Short => "buffer is shorter than the entry",
+        })
     }
 }
 
@@ -91,30 +99,46 @@ pub struct VecStore {
 }
 
 impl Store for VecStore {
-    type Error = NotNext;
+    type Error = StoreError;
 
-    fn len(&self) -> Result<u64, NotNext> {
+    fn len(&self) -> Result<u64, StoreError> {
         Ok(self.entries.len() as u64)
     }
 
-    fn read<'b>(&self, seq: u64, buffer: &'b mut [u8]) -> Result<Option<&'b [u8]>, NotNext> {
+    fn read<'b>(&self, seq: u64, buffer: &'b mut [u8]) -> Result<Option<&'b [u8]>, StoreError> {
         let Some(entry) = usize::try_from(seq)
             .ok()
             .and_then(|seq| self.entries.get(seq))
         else {
             return Ok(None);
         };
-        let target = &mut buffer[..entry.len()];
+        // A short buffer is an error, never a partial entry (`Store::read`).
+        let target = buffer.get_mut(..entry.len()).ok_or(StoreError::Short)?;
         target.copy_from_slice(entry);
         Ok(Some(target))
     }
 
-    fn append(&mut self, seq: u64, bytes: &[u8], _: &Index) -> Result<(), NotNext> {
+    fn append(&mut self, seq: u64, bytes: &[u8], _: &Index) -> Result<(), StoreError> {
         if seq != self.entries.len() as u64 {
-            return Err(NotNext);
+            return Err(StoreError::NotNext);
         }
         self.entries.push(bytes.to_vec());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Store, StoreError, VecStore};
+
+    #[test]
+    fn a_short_buffer_is_an_error() {
+        let store = VecStore {
+            entries: vec![vec![1, 2, 3]],
+        };
+        assert_eq!(store.read(0, &mut [0; 2]), Err(StoreError::Short));
+        assert_eq!(store.read(0, &mut [0; 3]), Ok(Some(&[1, 2, 3][..])));
+        assert_eq!(store.read(1, &mut [0; 3]), Ok(None));
     }
 }
 
@@ -141,7 +165,7 @@ impl Log {
         &mut self,
         key: &SigningKey,
         body: Body<'_>,
-    ) -> Result<Appended, journal::Error<NotNext>> {
+    ) -> Result<Appended, journal::Error<StoreError>> {
         let mut scratch = vec![0u8; MAX_ENTRY_LEN];
         let mut out = vec![0u8; MAX_ENTRY_LEN];
         self.journal.append(key, AT, body, &mut scratch, &mut out)
@@ -170,7 +194,7 @@ pub fn verify(
     store: &VecStore,
     genesis: Position,
     known: Option<&Position>,
-) -> Result<Position, journal::Error<NotNext>> {
+) -> Result<Position, journal::Error<StoreError>> {
     let mut buffer = vec![0u8; MAX_ENTRY_LEN];
     journal::verify(store, genesis, known, &mut buffer)
 }

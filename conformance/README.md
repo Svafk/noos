@@ -38,6 +38,8 @@ cargo test -p pas-conformance-journal
 | N-DUP-02 | intent without key, without class, without both; undefined class; key of the wrong length | Runs |
 | N-DUP-05 | result naming a message, with another key, with another intent's hash, or naming an entry at or after itself | Runs |
 | N-DUP-09 | second result, by the same writer and by the next writer after a lease transfer | Runs |
+| N-DUP-10 | result for an intent that a retry under the same key has replaced | Runs |
+| N-DUP-11 | intent under a new key with 128 intents open | Runs |
 | N-RPL-05 | entry of another agent's journal, written by the same key | Runs |
 | N-RPL-06 | entry payload signed under another context label | Runs |
 | N-RBK-07 | | Waits for a storage adapter whose engine keeps history (I.7b) |

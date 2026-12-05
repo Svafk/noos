@@ -67,7 +67,7 @@ The repository is a Rust workspace. Any directory under `core/`, `storage/`,
 | `core/` | Reference implementation in Rust (`no_std`-compatible core) | `core/cbor` (`pas-cbor`): deterministic CBOR codec; `core/journal` (`pas-journal`): signed, hash-linked journal and storage trait; `core/model` (`pas-model`): state model |
 | `storage/` | Storage adapters, one crate per engine | Empty |
 | `adapters/` | Runtime adapters, one crate per agent runtime | Empty |
-| `conformance/` | Conformance and negative test suite | Negative case catalogue (`catalog.md`); `conformance/journal` (`pas-conformance-journal`): the eleven journal cases that can run today |
+| `conformance/` | Conformance and negative test suite | Negative case catalogue (`catalog.md`); `conformance/journal` (`pas-conformance-journal`): the thirteen journal cases that can run today |
 | `benchmarks/` | Reproducible measurements | Stoolap spike (`stoolap-spike.md`), storage scale measurement (`storage-scale.md`) |
 | `examples/` | Worked scenarios | `examples/enterprise-procurement`: state of a purchase requisition at its migration points |
 | `research/` | Prior-art comparison | Prior-art matrix (`prior-art-matrix.md`) |

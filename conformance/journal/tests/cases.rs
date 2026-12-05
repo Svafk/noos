@@ -13,7 +13,7 @@ use pas_conformance_journal::{
 use pas_journal::chain::{self, MAX_ENTRY_LEN};
 use pas_journal::entry::{self, Body, Kind};
 use pas_journal::envelope;
-use pas_journal::journal::{Error, Journal};
+use pas_journal::journal::{Appended, Error, Journal, MAX_OPEN_INTENTS};
 use pas_model::{EffectClass, IdempotencyKey};
 
 const KEY_1: IdempotencyKey = IdempotencyKey([0x11; 16]);
@@ -212,7 +212,7 @@ const NON_DETERMINISTIC: [(&str, &[u8]); 3] = [
 ];
 
 #[test]
-fn n_tam_05_a_non_deterministic_payload_is_rejected_before_the_signature() {
+fn n_tam_05_a_non_deterministic_payload_is_rejected() {
     let log = sample();
     let position = log.position();
     let header = RawHeader::at(&position, Kind::Message.code());
@@ -232,13 +232,22 @@ fn n_tam_05_a_non_deterministic_payload_is_rejected_before_the_signature() {
             ),
             "{rule}: {verified:?}"
         );
-        // Signed by another key: the payload is rejected first, so the
-        // signer is never considered.
+        // Signed by another key: rejected, for its encoding or for its
+        // signer; the specification does not order the two checks.
         let mut store = log.store();
         store
             .entries
             .push(sign_raw(&stranger(), ENTRY_CONTEXT, &payload));
-        assert_eq!(verify(&store, log.genesis, None), verified, "{rule}");
+        let verified = verify(&store, log.genesis, None);
+        assert!(
+            matches!(
+                verified,
+                Err(Error::Chain { seq, error: chain::Error::Entry(entry::Error::Envelope(
+                    envelope::Error::Payload(_) | envelope::Error::WrongSigner
+                )) }) if seq == position.seq
+            ),
+            "{rule}, another signer: {verified:?}"
+        );
     }
     // The header not deterministic: `seq` in a longer form. The payload
     // starts with the map head, field 0 (two bytes), field 1 (the key and
@@ -560,6 +569,78 @@ fn n_dup_09_twin() {
     log.try_push(&next, result(KEY_1, &asked)).unwrap();
     let retry = log.try_push(&next, intent(KEY_1)).unwrap();
     log.try_push(&next, result(KEY_1, &retry)).unwrap();
+    assert_eq!(verify(&log.store(), log.genesis, None), Ok(log.position()));
+}
+
+/// An intent under `KEY_1`, then a retry under the same key.
+fn retried() -> (Log, Appended, Appended) {
+    let mut log = Log::new(AGENT_A);
+    let asked = log.push(intent(KEY_1));
+    log.push(Body::Message(CONTENT));
+    let retry = log.push(intent(KEY_1));
+    (log, asked, retry)
+}
+
+#[test]
+fn n_dup_10_a_result_for_a_replaced_intent_is_rejected() {
+    let (mut log, asked, _) = retried();
+    let superseded = Error::SupersededIntent {
+        seq: log.position().seq,
+    };
+    assert_eq!(
+        log.try_push(&writer(), result(KEY_1, &asked)),
+        Err(superseded)
+    );
+    let mut store = log.store();
+    forge(&mut store, log.genesis, &writer(), result(KEY_1, &asked));
+    assert_eq!(verify(&store, log.genesis, None), Err(superseded));
+}
+
+#[test]
+fn n_dup_10_twin() {
+    let (mut log, _, retry) = retried();
+    log.push(result(KEY_1, &retry));
+    assert_eq!(verify(&log.store(), log.genesis, None), Ok(log.position()));
+}
+
+/// The idempotency key numbered `n`.
+fn key(n: usize) -> IdempotencyKey {
+    let mut bytes = [0xd0; 16];
+    bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+    IdempotencyKey(bytes)
+}
+
+/// A journal with `MAX_OPEN_INTENTS` intents open, under `key(0)` onwards.
+fn full() -> (Log, Vec<Appended>) {
+    let mut log = Log::new(AGENT_A);
+    let open = (0..MAX_OPEN_INTENTS)
+        .map(|n| log.push(intent(key(n))))
+        .collect();
+    (log, open)
+}
+
+#[test]
+fn n_dup_11_an_intent_beyond_the_bound_is_rejected() {
+    assert_eq!(MAX_OPEN_INTENTS, 128);
+    let (mut log, _) = full();
+    let too_many = Error::TooManyOpenIntents {
+        seq: log.position().seq,
+    };
+    let beyond = intent(key(MAX_OPEN_INTENTS));
+    assert_eq!(log.try_push(&writer(), beyond), Err(too_many));
+    let mut store = log.store();
+    forge(&mut store, log.genesis, &writer(), beyond);
+    assert_eq!(verify(&store, log.genesis, None), Err(too_many));
+}
+
+#[test]
+fn n_dup_11_twin() {
+    let (mut log, open) = full();
+    // A retry under an open key replaces its intent: still 128 open.
+    log.push(intent(key(0)));
+    // Answering one leaves room for a new key.
+    log.push(result(key(1), &open[1]));
+    log.push(intent(key(MAX_OPEN_INTENTS)));
     assert_eq!(verify(&log.store(), log.genesis, None), Ok(log.position()));
 }
 

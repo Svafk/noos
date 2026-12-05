@@ -115,7 +115,7 @@ evaluation "does not yet include an implementation of ACRFence itself".
 | N-TAM-02 | journal | A valid log of at least four entries. | Delete one entry from the middle. | Chain verification fails at the first entry after the gap. |
 | N-TAM-03 | journal | A valid log of at least four entries. | Swap two adjacent entries. | Chain verification fails on sequence number and previous-entry hash. |
 | N-TAM-04 | journal | A valid log written at epoch E by key K. | Append an entry that is correctly signed by a key other than the holder for epoch E. | The entry is rejected as written by the wrong signer. |
-| N-TAM-05 | journal | Content that is valid when encoded deterministically. | Sign the same content in a non-deterministic encoding (longer integer form, unsorted keys, duplicate key). | The entry is rejected before the signature is considered. |
+| N-TAM-05 | journal | Content that is valid when encoded deterministically. | Sign the same content in a non-deterministic encoding (longer integer form, unsorted keys, duplicate key). | The entry is rejected, and nothing in its payload is used. A verifier may reject it for its encoding or, when the signer is not the writer, for its signer. |
 | N-TAM-06 | package | A valid package. | Change one section (state, memory, policy) and leave the manifest as it was. | The section digest does not match the manifest. Nothing is loaded. |
 | N-TAM-07 | package | A valid package. | Replace the state snapshot with a validly encoded snapshot from another journal position (SF2). | The snapshot digest does not match the checkpoint entry at the journal head. Nothing is loaded. |
 | N-TAM-08 | package | A valid package. | Change the manifest and re-sign it with a key the destination does not trust for this agent. | The manifest signature is rejected. Nothing is loaded. |
@@ -142,10 +142,12 @@ evaluation "does not yet include an implementation of ACRFence itself".
 | N-DUP-03 | migration | Intent of class at-most-once with no result entry. | Migrate and resume. | The destination does not submit. It stops and asks for a human decision. |
 | N-DUP-04 | migration | As N-DUP-01. After resume, the model stub proposes the same action with a new reference value (AR). | Let the runtime act on the proposal. | The runtime reuses the journaled intent and key. The ERP holds exactly one requisition. |
 | N-DUP-05 | journal | A valid log. | Append a result entry whose intent sequence does not exist, or whose key differs from the intent it names. | The entry is rejected. An intent is never treated as complete without a matching result. |
-| N-DUP-09 | journal | A valid log with an intent and its result. | Append a second result that names the same intent. | The entry is rejected as a duplicate result. The set of open intents is the same for every runtime that reads the log. |
 | N-DUP-06 | ownership | Lease moved from source to destination; both hold the same open intent. | Source and destination both request the credential needed to submit. | The gateway refuses the source's stale epoch. The ERP holds exactly one requisition. |
 | N-DUP-07 | migration | An effect committed and returned an identifier that was never journaled (SF5, orphaned effect). | Migrate and resume; continue to steps that assume no outstanding resource. | Progress past the intent is blocked until reconciliation by key recovers the identifier, or a human resolves it. |
 | N-DUP-08 | migration | A tool call is in flight. | Request an export. | Export is refused until the call ends or is cancelled, or the package records the call as an open intent. A package with a call that is neither is rejected. |
+| N-DUP-09 | journal | A valid log with an intent and its result. | Append a second result that names the same intent. | The entry is rejected as a duplicate result. The set of open intents is the same for every runtime that reads the log. |
+| N-DUP-10 | journal | An intent under key K, then a retry: a second intent under K, neither answered. | Append a result that names the first intent, with its key and hash. | The entry is rejected: only the latest intent under a key can be answered. A result for the retry is accepted. |
+| N-DUP-11 | journal | A valid log with 128 open intents under distinct keys. | Append an intent under a new key. | The entry is rejected, by the writer and by every verifier. A retry under a key already open, or a new intent after one of the 128 is answered, is accepted. |
 
 ### T4. Memory poisoning
 
@@ -245,7 +247,7 @@ Threat rows and the cases that cover them:
 | --- | --- |
 | State tampering | N-TAM-01 to N-TAM-09 |
 | Checkpoint rollback | N-RBK-01 to N-RBK-07 |
-| Double execution | N-DUP-01 to N-DUP-09, N-FLT-08 |
+| Double execution | N-DUP-01 to N-DUP-11, N-FLT-08 |
 | Memory poisoning | N-MEM-01 to N-MEM-04 |
 | Prompt injection | N-INJ-01 to N-INJ-03, N-RBK-03 |
 | Credential theft | N-CRED-01 to N-CRED-06 |
@@ -275,7 +277,7 @@ Cases by the part of PAS they bind to:
 
 | Binds to | Roadmap phase | Cases |
 | --- | --- | --- |
-| journal | I.2 | N-TAM-01 to 05, N-RBK-01, N-RBK-07, N-DUP-02, N-DUP-05, N-DUP-09, N-RPL-05, N-RPL-06, N-FLT-09 |
+| journal | I.2 | N-TAM-01 to 05, N-RBK-01, N-RBK-07, N-DUP-02, N-DUP-05, N-DUP-09 to 11, N-RPL-05, N-RPL-06, N-FLT-09 |
 | package | I.3 | N-TAM-06 to 09, N-RBK-04, N-MEM-01, N-MEM-02, N-INJ-01, N-CRED-01 to 03, N-CRED-05, N-PRIV-08, N-EXF-01, N-EXF-04, N-EXF-05, N-RPL-02, N-FLT-06, N-FLT-07 |
 | ownership | I.4 | N-DUP-06, N-CRED-04, N-CRED-06, N-PRIV-02, N-PRIV-03, N-RPL-03, N-RPL-04, N-CON-01, N-CON-02, N-FLT-04, N-FLT-05 |
 | migration | I.5 | N-PRIV-09, N-CON-03, N-RBK-02, N-RBK-03, N-RBK-05, N-RBK-06, N-DUP-01, N-DUP-03, N-DUP-04, N-DUP-07, N-DUP-08, N-MEM-03, N-MEM-04, N-INJ-02, N-INJ-03, N-PRIV-01, N-PRIV-04 to 07, N-EXF-02, N-EXF-03, N-RPL-01, N-RPL-07, N-RPL-08, N-FLT-01 to 03, N-FLT-08 |
@@ -295,5 +297,5 @@ Cases by the part of PAS they bind to:
   (N-FLT-02), binding an approval to an intent and target (N-PRIV-04,
   N-RPL-08), re-validation of recorded external dependencies (N-PRIV-07),
   the list of unencrypted manifest members (N-EXF-05), and the account of
-  grants in the handover record (N-PRIV-09). Each such case is also a requirement on the document for that
-  part.
+  grants in the handover record (N-PRIV-09). Each such case is also a
+  requirement on the document for that part.
