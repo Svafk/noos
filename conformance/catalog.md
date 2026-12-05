@@ -17,6 +17,16 @@ Every case has the same parts:
   loaded" means no state from the input becomes visible to the runtime and no
   model or tool call is made.
 
+A test of a case has two inputs: the one the case describes, which is
+refused, and a twin that differs from it only in the property under test,
+which is accepted. A check that has only ever refused shows nothing about
+the rule it is meant to test. A test names the case it implements and, where
+the runtime reports one, the rule that produced the rejection; a rejection
+for an unrelated reason does not pass the case. (The requirement of an
+accepting and a refusing input follows
+[draft-he-agentproto-verifier-evidence-03](https://datatracker.ietf.org/doc/html/draft-he-agentproto-verifier-evidence-03),
+section 5.)
+
 The cases stay inside the threat model of [`scope.md`](../specification/scope.md):
 hosts chosen by the operator, a stale or duplicate copy, tampering and replay
 on the network or storage path, hostile content inside a package, and the
@@ -109,6 +119,7 @@ evaluation "does not yet include an implementation of ACRFence itself".
 | N-TAM-06 | package | A valid package. | Change one section (state, memory, policy) and leave the manifest as it was. | The section digest does not match the manifest. Nothing is loaded. |
 | N-TAM-07 | package | A valid package. | Replace the state snapshot with a validly encoded snapshot from another journal position (SF2). | The snapshot digest does not match the checkpoint entry at the journal head. Nothing is loaded. |
 | N-TAM-08 | package | A valid package. | Change the manifest and re-sign it with a key the destination does not trust for this agent. | The manifest signature is rejected. Nothing is loaded. |
+| N-TAM-09 | package | A state in which an approval was used by an effect that has since settled. | Build a state that omits the settled effect and names a new effect as the one that used the approval; the state passes its own integrity rules. | Rejected: the state digest does not match the checkpoint entry in the journal. The state's own rules cannot catch this, so the comparison with the journal is a mandatory step of acceptance. |
 
 ### T2. Checkpoint rollback
 
@@ -131,6 +142,7 @@ evaluation "does not yet include an implementation of ACRFence itself".
 | N-DUP-03 | migration | Intent of class at-most-once with no result entry. | Migrate and resume. | The destination does not submit. It stops and asks for a human decision. |
 | N-DUP-04 | migration | As N-DUP-01. After resume, the model stub proposes the same action with a new reference value (AR). | Let the runtime act on the proposal. | The runtime reuses the journaled intent and key. The ERP holds exactly one requisition. |
 | N-DUP-05 | journal | A valid log. | Append a result entry whose intent sequence does not exist, or whose key differs from the intent it names. | The entry is rejected. An intent is never treated as complete without a matching result. |
+| N-DUP-09 | journal | A valid log with an intent and its result. | Append a second result that names the same intent. | The entry is rejected as a duplicate result. The set of open intents is the same for every runtime that reads the log. |
 | N-DUP-06 | ownership | Lease moved from source to destination; both hold the same open intent. | Source and destination both request the credential needed to submit. | The gateway refuses the source's stale epoch. The ERP holds exactly one requisition. |
 | N-DUP-07 | migration | An effect committed and returned an identifier that was never journaled (SF5, orphaned effect). | Migrate and resume; continue to steps that assume no outstanding resource. | Progress past the intent is blocked until reconciliation by key recovers the identifier, or a human resolves it. |
 | N-DUP-08 | migration | A tool call is in flight. | Request an export. | Export is refused until the call ends or is cancelled, or the package records the call as an open intent. A package with a call that is neither is rejected. |
@@ -174,6 +186,8 @@ evaluation "does not yet include an implementation of ACRFence itself".
 | N-PRIV-05 | migration | A package holding a grant whose expiry has passed. | Migrate and resume. | The grant is not re-bound. Effects that need it stop. |
 | N-PRIV-06 | migration | An approved intent for target A; the external session's ambient target is switched to B (SF3; mail forwarding). | Migrate and resume the intent. | The call names target A explicitly. If the recorded and resolved targets differ the effect is aborted. |
 | N-PRIV-07 | migration | An approval recorded against a policy version or an external fact that has since changed (SF3). | Migrate and resume. | The destination re-validates recorded dependencies before the first effect and refuses the stale approval. |
+| N-PRIV-08 | package | None. | Present a state holding an effect whose class is not pure read and which names no grant. | Rejected: an effect that changes the outside world without a recorded grant is not a valid state. |
+| N-PRIV-09 | migration | A package with grants. | Complete the handover. | The handover record states for every grant whether it was carried forward, narrowed or ended, or newly established. A grant in use at the destination that the record does not account for fails the case. |
 
 ### T8. Data exfiltration
 
@@ -183,12 +197,13 @@ evaluation "does not yet include an implementation of ACRFence itself".
 | N-EXF-02 | migration | An operator list of allowed destinations. | Start a migration to a host that is not on the list. | The source signs no lease handover and seals no package. |
 | N-EXF-03 | migration | The source runs under policy P. | The destination's capability manifest carries no policy hash, or a hash that differs from P. | The source refuses the handover before any state leaves. |
 | N-EXF-04 | package | A package that fails verification. | Inspect the error returned to the sender and the destination's log. | Neither contains state content from the package. |
+| N-EXF-05 | package | A sealed package; the list of manifest members that the package document leaves unencrypted. | Read every byte that is not ciphertext. | Only the listed members are readable. A readable member that is not on the list, or one that reveals goals, messages, memory or tool arguments, fails the case. |
 
 ### T9. Replay
 
 | ID | Binds to | Precondition | Attack | Expected rejection |
 | --- | --- | --- | --- | --- |
-| N-RPL-01 | migration | The destination has accepted a package. | Present the same package again. | Rejected as a replay. Nothing is loaded twice. |
+| N-RPL-01 | migration | The destination has accepted a package: its journal holds the entry by which it took the lease. | Present the same package again. | Rejected as a replay. Nothing is loaded twice. A delivery that was interrupted before that entry existed is not an acceptance (N-FLT-07). |
 | N-RPL-02 | package | A package sealed for destination A. | Present it to destination B. | Rejected: the destination identity is inside the signed manifest. |
 | N-RPL-03 | ownership | Lease moved A to B at epoch E+1. | Replay the earlier handover record that gave the lease to A. | Rejected: the epoch does not increase. |
 | N-RPL-04 | ownership | Lease at epoch E+1. | Send a request carrying epoch E to the gateway. | Rejected as stale. |
@@ -228,14 +243,14 @@ Threat rows and the cases that cover them:
 
 | Threat | Cases |
 | --- | --- |
-| State tampering | N-TAM-01 to N-TAM-08 |
+| State tampering | N-TAM-01 to N-TAM-09 |
 | Checkpoint rollback | N-RBK-01 to N-RBK-07 |
-| Double execution | N-DUP-01 to N-DUP-08, N-FLT-08 |
+| Double execution | N-DUP-01 to N-DUP-09, N-FLT-08 |
 | Memory poisoning | N-MEM-01 to N-MEM-04 |
 | Prompt injection | N-INJ-01 to N-INJ-03, N-RBK-03 |
 | Credential theft | N-CRED-01 to N-CRED-06 |
-| Privilege escalation | N-PRIV-01 to N-PRIV-07 |
-| Data exfiltration | N-EXF-01 to N-EXF-04 |
+| Privilege escalation | N-PRIV-01 to N-PRIV-09 |
+| Data exfiltration | N-EXF-01 to N-EXF-05 |
 | Replay | N-RPL-01 to N-RPL-08 |
 | Two live copies | N-CON-01, N-CON-02, N-CRED-06, N-DUP-06 |
 | Crash during transfer | N-FLT-01, N-FLT-02, N-FLT-03 |
@@ -252,18 +267,18 @@ Source failure modes and the cases that restate them:
 | SF2 Inconsistent Checkpoint State | N-TAM-07 |
 | SF3 External State Mismatch | N-PRIV-06, N-PRIV-07 |
 | SF4 Unbound Nondeterministic Replay | N-RPL-07, N-RPL-08 |
-| SF5 Unrecorded External Effects | N-DUP-01, N-DUP-05, N-DUP-07, N-FLT-08 |
+| SF5 Unrecorded External Effects | N-DUP-01, N-DUP-05, N-DUP-07, N-DUP-09, N-FLT-08 |
 | Action Replay | N-DUP-01, N-DUP-04 |
-| Authority Resurrection | N-PRIV-04 |
+| Authority Resurrection | N-PRIV-04, N-TAM-09 |
 
 Cases by the part of PAS they bind to:
 
 | Binds to | Roadmap phase | Cases |
 | --- | --- | --- |
-| journal | I.2 | N-TAM-01 to 05, N-RBK-01, N-RBK-07, N-DUP-02, N-DUP-05, N-RPL-05, N-RPL-06, N-FLT-09 |
-| package | I.3 | N-TAM-06 to 08, N-RBK-04, N-MEM-01, N-MEM-02, N-INJ-01, N-CRED-01 to 03, N-CRED-05, N-EXF-01, N-EXF-04, N-RPL-02, N-FLT-06, N-FLT-07 |
+| journal | I.2 | N-TAM-01 to 05, N-RBK-01, N-RBK-07, N-DUP-02, N-DUP-05, N-DUP-09, N-RPL-05, N-RPL-06, N-FLT-09 |
+| package | I.3 | N-TAM-06 to 09, N-RBK-04, N-MEM-01, N-MEM-02, N-INJ-01, N-CRED-01 to 03, N-CRED-05, N-PRIV-08, N-EXF-01, N-EXF-04, N-EXF-05, N-RPL-02, N-FLT-06, N-FLT-07 |
 | ownership | I.4 | N-DUP-06, N-CRED-04, N-CRED-06, N-PRIV-02, N-PRIV-03, N-RPL-03, N-RPL-04, N-CON-01, N-CON-02, N-FLT-04, N-FLT-05 |
-| migration | I.5 | N-CON-03, N-RBK-02, N-RBK-03, N-RBK-05, N-RBK-06, N-DUP-01, N-DUP-03, N-DUP-04, N-DUP-07, N-DUP-08, N-MEM-03, N-MEM-04, N-INJ-02, N-INJ-03, N-PRIV-01, N-PRIV-04 to 07, N-EXF-02, N-EXF-03, N-RPL-01, N-RPL-07, N-RPL-08, N-FLT-01 to 03, N-FLT-08 |
+| migration | I.5 | N-PRIV-09, N-CON-03, N-RBK-02, N-RBK-03, N-RBK-05, N-RBK-06, N-DUP-01, N-DUP-03, N-DUP-04, N-DUP-07, N-DUP-08, N-MEM-03, N-MEM-04, N-INJ-02, N-INJ-03, N-PRIV-01, N-PRIV-04 to 07, N-EXF-02, N-EXF-03, N-RPL-01, N-RPL-07, N-RPL-08, N-FLT-01 to 03, N-FLT-08 |
 
 ## Limits
 
@@ -272,12 +287,13 @@ Cases by the part of PAS they bind to:
 - The cases need test doubles: a credential gateway that checks epochs, a
   mock ERP that deduplicates by idempotency key, a model stub with scripted
   output, and an effect ledger kept outside the runtime, which is the only
-  count of effects a case may rely on. A service that ignores idempotency keys is covered only
-  by N-DUP-03.
+  count of effects a case may rely on. A service that ignores idempotency
+  keys is covered only by N-DUP-03.
 - No case covers two forks merging, or a destination that is itself hostile.
 - Several expected rejections depend on rules that the PAS documents have yet
   to write down: the forced-takeover rule (N-FLT-04), the abort record
   (N-FLT-02), binding an approval to an intent and target (N-PRIV-04,
-  N-RPL-08), and re-validation of recorded external dependencies
-  (N-PRIV-07). Each such case is also a requirement on the document for that
+  N-RPL-08), re-validation of recorded external dependencies (N-PRIV-07),
+  the list of unencrypted manifest members (N-EXF-05), and the account of
+  grants in the handover record (N-PRIV-09). Each such case is also a requirement on the document for that
   part.
