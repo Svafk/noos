@@ -1,6 +1,6 @@
 # Prior-art matrix
 
-Status: research note, 2026-12-04. It records what thirteen existing works say
+Status: research note, 2026-12-05. It records what nineteen existing works say
 about the clauses of the PAS migration contract, read from primary sources.
 It informs decision K1 (write a new specification, or profile an existing
 one). It makes no claim that anything in PAS is new; it reports only what the
@@ -8,7 +8,8 @@ texts listed below contain.
 
 ## Method
 
-- Every source was fetched on **2026-12-04** and read from the primary text,
+- Every source was fetched on the date in the "Accessed" column (2026-12-04
+  or 2026-12-05) and read from the primary text,
   not from summaries. "Full text" means every line of the listed files was
   read. Anything not read is listed under "Not read" for that work.
 - The clause values were assigned strictly:
@@ -56,20 +57,26 @@ Each cell gives the value and the place in the source that supports it.
 | Letta Agent File (.af) | silent ([README][af]) | silent ([README][af]) | silent ([README][af]) | partial ([README, FAQ][af]) | silent ([README][af]) | silent ([README][af]) | partial ([README][af]) | silent ([README][af]) |
 | OpenCheckpoint v0.1 | partial ([spec §2, §9.1][oc-spec]) | silent ([spec §10.3][oc-spec]) | defines ([spec §9.3][oc-spec]) | out of scope ([RFC 0001 Requirements][oc-rfc], [spec §1.2][oc-spec]) | defines ([spec §6.6, §10.3, §10.7][oc-spec]) | partial ([spec §6.8, §10.7][oc-spec]) | defines ([spec §3, §6][oc-spec]) | defines, for validators ([conformance suite][oc-conf]) |
 | Oracle Open Agent Specification 26.3.1 | silent ([spec][oas]) | silent ([spec][oas]) | silent ([spec][oas]) | partial ([Sensitive fields, Authentication][oas]) | silent ([Retry Policy][oas]) | partial ([Versioning][oas]) | partial ([spec][oas]) | silent ([spec][oas], [changelog][oas-log]) |
+| Agent Session Protocol | silent ([all files][asp]) | partial ([contract schema][asp-ts]) | partial ([overview][asp-over]) | partial ([usl-convert README][usl-conv]) | partial ([contract schema][asp-ts]) | partial ([fidelity][asp-fid]) | defines ([contract schema][asp-ts], [bundle][usl-conv]) | partial ([usl-convert README][usl-conv]) |
+| Agent Client Protocol, session lifecycle | partial ([v2 session setup][acp-v2]) | partial ([v2 session setup][acp-v2]) | partial ([session fork RFD][acp-fork]) | partial ([v2 session setup][acp-v2]) | partial ([v2 session setup][acp-v2]) | partial ([v2 session setup][acp-v2]) | partial ([v2 session setup][acp-v2]) | silent ([pages read][acp-v2]) |
+| Security Principal and Verifier Binding | silent ([whole text][bu]) | partial ([§8.1.3][bu]) | partial ([§8, §8.1.1][bu]) | partial ([§8.1.2, §8.2][bu]) | partial ([§8.2, §26][bu]) | silent ([whole text][bu]) | out of scope ([§2, §6][bu]) | partial ([§9, §26][bu]) |
+| Exercise and Completeness Evidence | silent ([whole text][he]) | silent ([whole text][he]) | silent ([whole text][he]) | silent ([whole text][he]) | silent ([whole text][he]) | silent ([whole text][he]) | out of scope ([abstract, §11][he]) | partial ([§5–§9, App. A][he]) |
+| Preserving Evaluation State | silent ([whole text][konda]) | silent ([whole text][konda]) | silent ([whole text][konda]) | partial ([§8][konda]) | partial ([§4.1, §8][konda]) | silent ([§4.2][konda]) | out of scope ([§1][konda]) | partial ([§7.1][konda]) |
+| Independent Determinability of Agent Actions | silent ([whole text][wad]) | silent ([whole text][wad]) | silent ([whole text][wad]) | partial ([DET-4][wad]) | partial ([DET-1][wad]) | silent ([whole text][wad]) | out of scope ([abstract][wad]) | silent ([whole text][wad]) |
 | MIOS | unreadable | unreadable | unreadable | unreadable | unreadable | unreadable | unreadable | unreadable |
 
-Counts over the twelve works that were read:
+Counts over the eighteen works that were read:
 
 | Clause | defines | partial | out of scope | silent |
 | --- | --- | --- | --- | --- |
-| 1 Quiescence | 0 | 6 | 0 | 6 |
-| 2 Lease / epoch / fencing | 1 | 4 | 0 | 7 |
-| 3 Fork | 2 | 4 | 0 | 6 |
-| 4 Authority re-binding | 0 | 8 | 2 | 2 |
-| 5 Pending effects | 2 | 7 | 0 | 3 |
-| 6 Capability negotiation | 0 | 7 | 1 | 4 |
-| 7 Wire format | 2 | 9 | 1 | 0 |
-| 8 Conformance | 1 | 8 | 0 | 3 |
+| 1 Quiescence | 0 | 7 | 0 | 11 |
+| 2 Lease / epoch / fencing | 1 | 7 | 0 | 10 |
+| 3 Fork | 2 | 7 | 0 | 9 |
+| 4 Authority re-binding | 0 | 13 | 2 | 3 |
+| 5 Pending effects | 2 | 12 | 0 | 4 |
+| 6 Capability negotiation | 0 | 9 | 1 | 8 |
+| 7 Wire format | 3 | 10 | 5 | 0 |
+| 8 Conformance | 1 | 12 | 0 | 5 |
 
 ## Reading depth and access
 
@@ -87,6 +94,12 @@ Counts over the twelve works that were read:
 | Letta Agent File, [repository][af] and [documentation][af-doc] | Vendor format, documented as legacy | Full text: README and documentation page | The Pydantic schema the README links to | 2026-12-04 |
 | OpenCheckpoint, [RFC 0001][oc-rfc] and [spec v0.1][oc-spec], repository created 27 Oct 2026 | Draft RFC and draft specification | Full text: RFC 0001, spec v0.1, README, roadmap, governance, forking, security, validation and prior-art pages, conformance README and manifest | JSON Schema, fixture bodies, experiment write-ups | 2026-12-04 |
 | Oracle Open Agent Specification [26.3.1][oas] | Vendor specification | Prose language specification read in full; the generated JSON schema section was searched by keyword, not read; changelog read in full | Generated schema, SDK code | 2026-12-04 |
+| Agent Session Protocol, [specification repository][asp] and its storage implementation [universal-session-log][usl] | Draft, schema 1.0; one implementation by the same organisation | Full text: README, four specification pages, the TypeScript contract and materialiser, and three documents of the implementation | JSON Schema (not published yet), implementation source | 2026-12-05 |
+| Agent Client Protocol, [session pages][acp-v2] | Protocol documentation; version 2 in preview, session fork an unstable proposal | Full text of the six session pages only (v1 and v2 session setup, subagents, three design proposals) | The rest of the protocol: initialisation, authentication, prompt turn, tool calls, schema | 2026-12-05 |
+| Security Principal and Verifier Binding, [draft-bu-agentproto-security-principal-binding-09][bu], 17 Nov 2026 | Individual Internet-Draft, Informational, expires 21 May 2027 | Full text | Earlier revisions | 2026-12-05 |
+| Exercise and Completeness Evidence for Agent Protocol Verifier Results, [draft-he-agentproto-verifier-evidence-03][he], 31 Oct 2026 | Individual Internet-Draft, Informational, expires 4 May 2027 | Full text | Earlier revisions | 2026-12-05 |
+| Preserving Evaluation State in Agent Protocol Decisions, [draft-konda-agentproto-evaluation-state-03][konda], 26 Nov 2026 | Individual Internet-Draft, Informational, expires 30 May 2027 | Full text | Earlier revisions; the requirements draft it cites | 2026-12-05 |
+| Independent Determinability of Agent Actions, [draft-wadkins-agentproto-action-determinability-00][wad], 10 Sep 2026 | Individual Internet-Draft, Informational, expires 14 Mar 2027 | Full text | Nothing | 2026-12-05 |
 | MIOS | Unknown | **Unreadable**: no primary source matching the description we were given could be located | Everything | 2026-12-04 |
 
 Version 26.3.1 of the Oracle specification is the current one; 26.1.2 is an
@@ -250,6 +263,77 @@ execution or conversation state, and memory remains listed under components
 "for future versions". Its handling of sensitive fields (excluded on export,
 referenced, re-supplied at load) is a pattern for secret-free documents.
 
+### Agent Session Protocol
+
+A format for storing agent session logs and converting them between coding
+harnesses. Its "handoff" is export and import of a log: it "creates a **new
+session + handoff relation**, never masquerades as the same session", and
+"Importers never mutate the source session log". Nothing stops the source
+from continuing, and exported sessions carry no approval state and no
+pending actions. It is therefore a copy with a new identity, not a transfer
+of ownership. The contract has fields for an action lifecycle with an
+idempotency key, a request digest and an outcome of `outcome-unknown`, but
+they serve a client controlling one live session. The export bundle has a
+SHA-256 digest and no signature. Its rule for lossy conversion is worth
+reusing: "Missing required fields → **refuse to export** (never silently
+degrade)"; the implementation lists the profiles that would enforce it as
+future work. The lineage relations (fork, resume, handoff) are described in
+prose and do not occur in the contract file.
+
+### Agent Client Protocol, session lifecycle
+
+A protocol between an editor and one agent. A session is resumed with the
+agent that still holds it; the stored session has no defined format and no
+export. Resume is allowed while work continues ("`session/resume` does not
+imply idle"), and whether two connections may be active on one session "is
+up to the Agent". A fork is "a new session with its own `sessionId`" and
+leaves the source unchanged; the method is an unstable proposal. Two rules
+are close to what PAS needs: bindings are supplied again at every resume
+("Agents **SHOULD NOT** restore servers from earlier `session/new` or
+`session/resume` requests"), and a replayed tool call must not be given an
+invented outcome. Only the session pages were read.
+
+### Security Principal and Verifier Binding
+
+A review framework for claims about agent identity and delegation. It
+separates a logical agent, an agent instance and an "identity incarnation",
+and in an informative example lets a gateway recognise a replacement
+instance by an atomic update of a trusted head: "The update compares the
+exact expected predecessor and sequence atomically, so competing successors
+cannot both replace the same head under this exclusive profile." The example
+is explicit about its limits: it "does not establish migration of a remote
+A2A server", and proof of key possession does "not distinguish multiple
+processes holding copies of the same private key". It "does not by itself
+define a wire protocol". Its statement on resumption matches the PAS rule
+for open intents: "Resumption also leaves an unresolved earlier operation
+unresolved until its outcome is independently established, and supplies no
+justification to repeat it."
+
+### Exercise and Completeness Evidence
+
+Requirements on how results of conformance checks are reported, not on
+agents. A check "whose outcomes have only ever held one value" does not
+count as exercised: each rejection rule needs an input that is accepted and
+one that is refused. This applies to the negative catalogue in
+[`conformance/catalog.md`](../conformance/catalog.md), not to the contract.
+
+### Preserving Evaluation State
+
+Requirements for reporting whether an input to a decision was established,
+with five states including `not-established` and `stale`. A value that could
+not be established must not be reported as negative. On resumption it says
+that "Resumption alone does not justify submitting that operation again." It
+defines no encoding and no procedure for re-binding.
+
+### Independent Determinability of Agent Actions
+
+Requirements that a later evaluator can establish what governed an action.
+One requirement names handover and authority together: "Transfer of work or
+session state MUST NOT, by itself, be treated as evidence that authority was
+transferred", and after a handoff or resumption the evaluator must be able
+to tell which governing conditions "carried forward, which were narrowed or
+terminated, and which were newly established". It defines no mechanism.
+
 ### MIOS
 
 No primary source was found that matches the description we were given. The
@@ -267,6 +351,11 @@ projects found under that name are unrelated to agent state. The row stays
    precondition, authority re-binding at the destination, and capability
    negotiation at handover. Authority re-binding is the weakest: two works
    exclude it explicitly and the rest reference secrets without a procedure.
+   The nearest texts are informative or cover another case: the Security
+   Principal Binding draft recognises a replacement instance at one gateway
+   and excludes migration; the Agent Client Protocol has the client supply
+   bindings again when it resumes with the same agent; the Agent Session
+   Protocol refuses an export that would lose required fields.
 3. Single ownership is defined once, in the Continuity Kernel, for writers
    that share one store and one order, with a bounded model and no
    implementation. RIPA implements a local version and states that
@@ -278,10 +367,12 @@ projects found under that name are unrelated to agent state. The row stays
    specifies the handover side (uncertain operations, effect classes, verify
    before retry) as an unsigned document. No work joins the two under a
    transfer of ownership.
-5. Two works define a wire format for moved state (Autonomous Agent
-   Interchange Format, OpenCheckpoint). Both are JSON, neither signs the
-   state document, and neither is stable: one draft expires on 27 Dec 2026
-   with no later revision listed, the other says it may change incompatibly.
+5. Three works define a wire format for moved state (Autonomous Agent
+   Interchange Format, OpenCheckpoint, Agent Session Protocol). All are JSON
+   and none signs the state document. None is stable: one draft expires on
+   27 Dec 2026 with no later revision listed, one says it may change
+   incompatibly, and one is a draft whose schema exists as source code of a
+   single implementation.
 6. No work has a conformance suite that tests behaviour during a migration.
    The suites that exist test document validity.
 
@@ -309,24 +400,48 @@ projects found under that name are unrelated to agent state. The row stays
   | Pending-call and approval record shapes | Autonomous Agent Interchange Format `agent-state.schema.json` |
 
 The evidence supports the second option. It does not show that the contract
-is absent from all work in the field: this matrix covers thirteen named
+is absent from all work in the field: this matrix covers nineteen named
 works, and the items below were found and not read.
+
+The six works added on 2026-12-05 (Agent Session Protocol, Agent Client
+Protocol sessions and four agentproto drafts) leave the conclusion as it
+was. None of them defines a handover between runtimes; they add one more
+unsigned JSON format and several rules worth mapping:
+
+| PAS area | Source to map from |
+| --- | --- |
+| Replacement of an instance: expected-predecessor update, one-time transition authorisation, no advance on failure | Security Principal Binding §8.1 |
+| Authority delta in the handover record: carried forward, narrowed or terminated, newly established | Action Determinability DET-4 |
+| Reporting "not established" and "stale" apart from "negative" | Evaluation State §6 |
+| Refusing a lossy export; declared fidelity levels | Agent Session Protocol, fidelity |
+| Bindings supplied again at resume; no invented outcome for a replayed call | Agent Client Protocol v2, session setup |
+| An accepting and a refusing input for every rejection rule | Exercise and Completeness Evidence |
 
 ## Found and not read
 
-- Agent Session Protocol (ASP), a draft for storing and migrating agent
-  session logs between harnesses, named by OpenCheckpoint's prior-art page as
-  its closest work.
-- "Resume Means Resume" (arXiv 2608.03836), a conformance contract for
-  checkpoint, interrupt and resume in workflow persistence layers.
 - Handoff Debt (arXiv 2606.02875) and ContinuityBench, on the cost of
   handoffs between agents.
-- Agent Client Protocol `session/load`, `session/resume` and the unstable
-  `session/fork`.
-- The other agentproto drafts cited by Signed Handoff Context
-  (security-principal-binding, verifier-evidence, evaluation-state,
-  action-determinability).
+- The agentproto use-cases and requirements draft
+  (draft-ietf-agentproto-usecases-requirements-00), whose requirements on
+  dialog resumption the Evaluation State draft cites.
+- The parts of the Agent Client Protocol outside the session pages.
 
+"Resume Means Resume" (arXiv 2608.03836) was read for
+[`conformance/catalog.md`](../conformance/catalog.md) and is described
+there; it concerns resume inside one persistence layer.
+
+[asp]: https://github.com/agent-session-protocol/asp
+[asp-over]: https://github.com/agent-session-protocol/asp/blob/HEAD/spec/overview.md
+[asp-fid]: https://github.com/agent-session-protocol/asp/blob/HEAD/spec/fidelity.md
+[asp-ts]: https://github.com/agent-session-protocol/asp/blob/HEAD/schema/agent-session-contracts.ts
+[usl]: https://github.com/agent-session-protocol/universal-session-log
+[usl-conv]: https://github.com/agent-session-protocol/universal-session-log/blob/HEAD/packages/usl-convert/README.md
+[acp-v2]: https://agentclientprotocol.com/protocol/v2/session-setup.md
+[acp-fork]: https://agentclientprotocol.com/rfds/session-fork.md
+[bu]: https://datatracker.ietf.org/doc/html/draft-bu-agentproto-security-principal-binding-09
+[he]: https://datatracker.ietf.org/doc/html/draft-he-agentproto-verifier-evidence-03
+[konda]: https://datatracker.ietf.org/doc/html/draft-konda-agentproto-evaluation-state-03
+[wad]: https://datatracker.ietf.org/doc/html/draft-wadkins-agentproto-action-determinability-00
 [ripa]: https://arxiv.org/html/2609.00546
 [body]: https://arxiv.org/html/2607.28691
 [ck]: https://arxiv.org/html/2608.11632
