@@ -761,6 +761,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "pas-storage-stoolap"
+version = "0.0.0"
+dependencies = [
+ "pas-journal",
+ "pas-model",
+ "pas-storage-testkit",
+ "stoolap",
+]
+
+[[package]]
+name = "pas-storage-testkit"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "pas-journal",
+ "pas-model",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "pas-storage-torn-copy"
+version = "0.0.0"
+dependencies = [
+ "pas-journal",
+ "pas-model",
+ "pas-storage-stoolap",
+ "pas-storage-testkit",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

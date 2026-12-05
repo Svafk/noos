@@ -65,10 +65,10 @@ The repository is a Rust workspace. Any directory under `core/`, `storage/`,
 | --- | --- | --- |
 | `specification/` | PAS specification drafts and recorded decisions | Scope statement (`scope.md`), decisions (`decisions.md`), journal draft with test vectors (`journal.md`), state model draft (`PAS-0001.md`) |
 | `core/` | Reference implementation in Rust (`no_std`-compatible core) | `core/cbor` (`pas-cbor`): deterministic CBOR codec; `core/journal` (`pas-journal`): signed, hash-linked journal and storage trait; `core/model` (`pas-model`): state model |
-| `storage/` | Storage adapters, one crate per engine | Empty |
+| `storage/` | Storage adapters for the journal | `storage/stoolap` (`pas-storage-stoolap`), shared tests in `storage/testkit` |
 | `adapters/` | Runtime adapters, one crate per agent runtime | Empty |
 | `conformance/` | Conformance and negative test suite | Negative case catalogue (`catalog.md`); `conformance/journal` (`pas-conformance-journal`): the thirteen journal cases that can run today |
-| `benchmarks/` | Reproducible measurements | Stoolap spike (`stoolap-spike.md`), storage scale measurement (`storage-scale.md`) |
+| `benchmarks/` | Reproducible measurements | Stoolap spike (`stoolap-spike.md`), storage scale measurement (`storage-scale.md`), torn copy of a journal store (`storage-torn-copy.md`) |
 | `examples/` | Worked scenarios | `examples/enterprise-procurement`: state of a purchase requisition at its migration points |
 | `research/` | Prior-art comparison | Prior-art matrix (`prior-art-matrix.md`) |
 

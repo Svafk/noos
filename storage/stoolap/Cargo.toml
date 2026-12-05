@@ -1,0 +1,20 @@
+[package]
+name = "pas-storage-stoolap"
+description = "PAS journal storage on Stoolap"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pas-journal = { path = "../../core/journal" }
+pas-model = { path = "../../core/model", default-features = false }
+# The command-line shell and the jemalloc allocator are not needed to embed
+# the engine.
+stoolap = { version = "=0.5.1", default-features = false, features = ["parallel"] }
+
+[dev-dependencies]
+pas-storage-testkit = { path = "../testkit" }
+
+[lints]
+workspace = true

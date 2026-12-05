@@ -1,0 +1,16 @@
+[package]
+name = "pas-storage-torn-copy"
+description = "Copies a journal store while it is being written and reports what the copy holds"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pas-journal = { path = "../../core/journal" }
+pas-model = { path = "../../core/model", default-features = false }
+pas-storage-stoolap = { path = "../../storage/stoolap" }
+pas-storage-testkit = { path = "../../storage/testkit" }
+
+[lints]
+workspace = true

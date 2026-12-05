@@ -1,0 +1,16 @@
+[package]
+name = "pas-storage-testkit"
+description = "Shared tests for PAS storage adapters: the storage contract and the logical export"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pas-journal = { path = "../../core/journal" }
+pas-model = { path = "../../core/model", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
+
+[lints]
+workspace = true
