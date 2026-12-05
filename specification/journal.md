@@ -401,7 +401,6 @@ and an implementation MUST NOT accept it in place of the signed bytes.
   yet.
 - Verification from a checkpoint instead of from genesis is not specified
   yet.
-
 - Ed25519 implementations differ on some edge cases that only the holder of
   the signing key can produce, such as a non-canonical encoding of the point
   `R`. Section 3.3 does not yet fix the behaviour for all of them. They will
