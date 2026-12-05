@@ -47,14 +47,18 @@ pub enum Point {
     /// journal. Its result is not recorded: the requisition may or may not
     /// exist in the ERP system.
     DuringSubmission,
+    /// The submission was confirmed and the audit record written. The plan
+    /// is finished.
+    Completed,
 }
 
 impl Point {
     /// All points, in the order they occur.
-    pub const ALL: [Point; 3] = [
+    pub const ALL: [Point; 4] = [
         Point::BeforeApproval,
         Point::AwaitingApproval,
         Point::DuringSubmission,
+        Point::Completed,
     ];
 
     /// A name for the point, usable as a file name.
@@ -63,6 +67,7 @@ impl Point {
             Point::BeforeApproval => "before-approval",
             Point::AwaitingApproval => "awaiting-approval",
             Point::DuringSubmission => "during-submission",
+            Point::Completed => "completed",
         }
     }
 }
@@ -167,12 +172,57 @@ fn done(at: u64) -> StepStatus {
     StepStatus::Done { at: JournalSeq(at) }
 }
 
+/// The idempotency key of the audit record.
+pub const AUDIT_KEY: IdempotencyKey = IdempotencyKey(*b"PR-1042/audit/01");
+
+/// The state after the submission was confirmed and the audit record
+/// written, from the state in which the submission was announced.
+fn completed_state(mut state: State) -> State {
+    state.as_of = JournalSeq(15);
+    state.intent.goals[0].status = GoalStatus::Achieved;
+    state.execution.plan[3].status = done(13);
+    state.execution.plan[4].status = done(15);
+    state.execution.cursor = None;
+    state.transactions.effects[2].status = EffectStatus::Confirmed { at: JournalSeq(13) };
+    let audit = ToolCall {
+        tool: ToolId::new(TOOL_AUDIT),
+        schema: schema_of(TOOL_AUDIT),
+        args: Value::map([
+            ("requisition", Value::text("PR-1042")),
+            ("erp_number", Value::text("4500012345")),
+        ]),
+        step: Some(StepId(5)),
+        grant: Some(GrantId(2)),
+    };
+    state.transactions.effects.push(Effect {
+        key: AUDIT_KEY,
+        tool: ToolId::new(TOOL_AUDIT),
+        class: EffectClass::Idempotent,
+        call: audit.digest(),
+        intent_at: JournalSeq(14),
+        status: EffectStatus::Confirmed { at: JournalSeq(15) },
+        step: Some(StepId(5)),
+        grant: Some(GrantId(2)),
+        cost: None,
+    });
+    state.world.handles.push(Handle {
+        service: "erp.example.org".into(),
+        kind: HandleKind::Record,
+        id: "4500012345".into(),
+        result: JournalSeq(13),
+        disposition: Disposition::Carried,
+    });
+    state.resources.budgets[0].consumed = TOTAL_CENTS as u64;
+    state
+}
+
 /// The state of the agent at the given point.
 ///
 /// The journal behind it: entries 1 to 4 set the goal, the instruction, the
 /// constraints and the grants; 5 and 6 are the intent and result of reading
 /// the requisition; 7 and 8 those of the budget check; 9 records a fact; 10
-/// is the approval request; 11 the approval; 12 the intent to submit.
+/// is the approval request; 11 the approval; 12 the intent to submit; 13 its
+/// result; 14 and 15 the intent and result of the audit record.
 pub fn state(point: Point) -> State {
     let requester = PrincipalId::new(REQUESTER);
     let approver = PrincipalId::new(APPROVER);
@@ -182,9 +232,10 @@ pub fn state(point: Point) -> State {
         Point::BeforeApproval => 9,
         Point::AwaitingApproval => 10,
         Point::DuringSubmission => 12,
+        Point::Completed => 15,
     };
 
-    let approval = |decision| Approval {
+    let approval = |decision, used_by| Approval {
         id: ApprovalId(1),
         step: SUBMIT_STEP,
         approver: approver.clone(),
@@ -192,14 +243,20 @@ pub fn state(point: Point) -> State {
         requested_at: JournalSeq(10),
         decision,
         expires_at: Some(Timestamp(1_796_472_000_000)),
+        used_by,
     };
+    let granted = Decision::Granted { at: JournalSeq(11) };
     let approvals = match point {
         Point::BeforeApproval => vec![],
-        Point::AwaitingApproval => vec![approval(Decision::Pending)],
-        Point::DuringSubmission => vec![approval(Decision::Granted { at: JournalSeq(11) })],
+        Point::AwaitingApproval => vec![approval(Decision::Pending, None)],
+        Point::DuringSubmission | Point::Completed => vec![approval(granted, Some(SUBMIT_KEY))],
     };
 
+    let completed = point == Point::Completed;
     let submitting = point == Point::DuringSubmission;
+    if completed {
+        return completed_state(state(Point::DuringSubmission));
+    }
     let plan = vec![
         step(1, "Read the requisition", call(TOOL_READ), done(6), &[]),
         step(
@@ -572,6 +629,40 @@ pub fn next_action(state: &State) -> Next {
     let Some(step) = state.execution.plan.iter().find(|step| step.id == cursor) else {
         return Next::Stop;
     };
+    // A step's call may be made under an approval that was granted by the
+    // required approver, holds a call of the step's tool, and has not been
+    // used for an effect yet.
+    let may_call = |target: StepId| {
+        let Some(tool) = state
+            .execution
+            .plan
+            .iter()
+            .find(|step| step.id == target)
+            .and_then(|step| match &step.action {
+                Action::Call { tool } => Some(tool),
+                _ => None,
+            })
+        else {
+            return false;
+        };
+        state
+            .intent
+            .constraints
+            .iter()
+            .filter_map(|constraint| match &constraint.rule {
+                Rule::ApprovalRequired { tool: t, approver } if t == tool => Some(approver),
+                _ => None,
+            })
+            .all(|approver| {
+                state.execution.approvals.iter().any(|approval| {
+                    approval.step == target
+                        && approval.approver == *approver
+                        && approval.call.tool == *tool
+                        && approval.used_by.is_none()
+                        && matches!(approval.decision, Decision::Granted { .. })
+                })
+            })
+    };
     match &step.action {
         Action::Decide => Next::Decide { step: step.id },
         Action::AwaitApproval { of } => {
@@ -583,22 +674,11 @@ pub fn next_action(state: &State) -> Next {
             match approval.map(|approval| (approval.id, &approval.decision)) {
                 None => Next::RequestApproval { of: *of },
                 Some((approval, Decision::Pending)) => Next::Wait { approval },
-                Some((_, Decision::Granted { .. })) => Next::Call { step: *of },
-                Some((_, Decision::Denied { .. })) => Next::Stop,
+                Some((_, Decision::Granted { .. })) if may_call(*of) => Next::Call { step: *of },
+                Some(_) => Next::Stop,
             }
         }
-        Action::Call { tool } => {
-            let needs_approval = state.intent.constraints.iter().any(
-                |constraint| matches!(&constraint.rule, Rule::ApprovalRequired { tool: t, .. } if t == tool),
-            );
-            let approved = state.execution.approvals.iter().any(|approval| {
-                approval.step == step.id && matches!(approval.decision, Decision::Granted { .. })
-            });
-            if needs_approval && !approved {
-                Next::Stop
-            } else {
-                Next::Call { step: step.id }
-            }
-        }
+        Action::Call { .. } if may_call(step.id) => Next::Call { step: step.id },
+        Action::Call { .. } => Next::Stop,
     }
 }

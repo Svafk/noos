@@ -65,6 +65,20 @@ impl Value {
         }
     }
 
+    /// Whether the value is nested no deeper than [`MAX_DEPTH`], which is
+    /// what the decoder accepts.
+    pub fn within_depth(&self) -> bool {
+        fn fits(value: &Value, depth: usize) -> bool {
+            depth <= MAX_DEPTH
+                && match value {
+                    Value::List(items) => items.iter().all(|item| fits(item, depth + 1)),
+                    Value::Map(map) => map.iter().all(|(_, member)| fits(member, depth + 1)),
+                    _ => true,
+                }
+        }
+        fits(self, 0)
+    }
+
     /// The integer, if this is an integer value.
     pub fn as_int(&self) -> Option<i64> {
         match self {

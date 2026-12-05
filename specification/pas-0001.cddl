@@ -115,6 +115,7 @@ approval = {
   4: seq,                    ; requested_at
   5: decision,
   ? 6: timestamp,            ; expires_at
+  ? 7: idempotency-key,      ; used_by
 }
 
 decision = [0, []]                     ; pending

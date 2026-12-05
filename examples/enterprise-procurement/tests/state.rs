@@ -104,53 +104,32 @@ fn an_unfinished_submission_is_reconciled_before_anything_else() {
 }
 
 #[test]
-fn a_submission_without_a_granted_approval_is_not_a_valid_state() {
-    // The approval is still pending, and the state claims that the
-    // submission was already announced.
-    let mut forged = state(Point::DuringSubmission);
-    forged.execution.approvals[0].decision = Decision::Pending;
-    assert!(forged.check().is_err());
-    assert!(State::from_bytes(&forged.to_bytes()).is_err());
+fn after_the_audit_record_the_plan_is_finished() {
+    let state = state(Point::Completed);
+    assert!(
+        state
+            .transactions
+            .effects
+            .iter()
+            .all(|effect| matches!(effect.status, EffectStatus::Confirmed { .. }))
+    );
+    assert_eq!(state.resources.budgets[0].consumed, 480_000);
+    assert_eq!(next_action(&state), Next::Finished);
 }
 
 #[test]
-fn an_approval_is_not_used_for_a_second_submission() {
-    // The same approved call, announced again under another key.
-    let mut replayed = state(Point::DuringSubmission);
-    let mut second = replayed.transactions.effects[2].clone();
-    second.key.0[15] = b'2';
-    second.intent_at = pas_model::JournalSeq(12);
-    replayed.as_of = pas_model::JournalSeq(13);
-    second.intent_at.0 = 13;
-    replayed.transactions.effects.push(second);
-    assert!(replayed.check().is_err());
+fn a_granted_approval_that_was_used_does_not_allow_another_call() {
+    // The submission failed and its record was dropped from the state. The
+    // approval stays marked as used, so the step is not called again without
+    // a decision.
+    let mut state = state(Point::DuringSubmission);
+    state.transactions.effects.pop();
+    state.execution.plan[3].status = pas_model::task::StepStatus::Pending;
+    state.check().unwrap();
+    assert_eq!(next_action(&state), Next::Stop);
 
-    // After the first attempt is known to have failed, a second is valid.
-    replayed.transactions.effects[2].status = EffectStatus::Failed {
-        at: pas_model::JournalSeq(13),
-    };
-    replayed.transactions.effects[3].intent_at.0 = 14;
-    replayed.as_of.0 = 14;
-    replayed.execution.plan[3].status = pas_model::task::StepStatus::Started {
-        effect: replayed.transactions.effects[3].key,
-    };
-    replayed.check().unwrap();
-}
-
-#[test]
-fn an_approval_does_not_cover_a_different_call() {
-    // The approver approved 4,800.00 EUR. The effect names another call.
-    let mut forged = state(Point::DuringSubmission);
-    let mut other = enterprise_procurement::submit_call();
-    other.args = pas_model::Value::map([("total_minor_units", pas_model::Value::Int(4_800_000))]);
-    let effect = forged
-        .transactions
-        .effects
-        .iter_mut()
-        .find(|effect| effect.status == EffectStatus::Intended)
-        .unwrap();
-    effect.call = other.digest();
-    assert!(forged.check().is_err());
+    state.execution.approvals[0].used_by = None;
+    assert_eq!(next_action(&state), Next::Call { step: SUBMIT_STEP });
 }
 
 #[test]

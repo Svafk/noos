@@ -16,6 +16,8 @@ extern crate alloc;
 pub mod agent;
 #[cfg(feature = "alloc")]
 pub mod authority;
+#[cfg(feature = "alloc")]
+pub mod check;
 pub mod codec;
 #[cfg(feature = "alloc")]
 pub mod effect;
@@ -29,6 +31,8 @@ pub mod task;
 #[cfg(feature = "alloc")]
 pub mod value;
 
+#[cfg(feature = "alloc")]
+pub use check::IntegrityRule;
 #[cfg(feature = "alloc")]
 pub use state::{State, StateError};
 #[cfg(feature = "alloc")]

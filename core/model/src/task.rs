@@ -311,6 +311,12 @@ pub struct Approval {
     /// When an undecided request lapses.
     #[n(6)]
     pub expires_at: Option<Timestamp>,
+    /// The effect the approval was used for. An approval is used once: it is
+    /// set when the call is announced, and replaced only after that effect
+    /// is known not to have happened. It stays set after the effect is
+    /// settled and no longer listed.
+    #[n(7)]
+    pub used_by: Option<IdempotencyKey>,
 }
 
 impl Approval {

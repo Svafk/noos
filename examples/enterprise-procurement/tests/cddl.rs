@@ -160,6 +160,7 @@ fn the_choices_the_scenario_does_not_use_match_the_schema() {
     }
     let mut denied = state.execution.approvals[0].clone();
     denied.id.0 = 2;
+    denied.requested_at = JournalSeq(9);
     denied.decision = Decision::Denied { at: JournalSeq(10) };
     denied.expires_at = None;
     state.execution.approvals.push(denied);
@@ -200,6 +201,7 @@ fn the_choices_the_scenario_does_not_use_match_the_schema() {
         fact.kind = FactKind::Procedural;
         fact.origin = Origin::Observed;
         fact.source = source;
+        fact.recorded_at = JournalSeq(9);
         fact.valid_to = Some(Timestamp(1_796_990_400_000));
         state.memory.facts.push(fact);
     }
