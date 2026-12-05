@@ -8,6 +8,9 @@ publish.workspace = true
 
 [dependencies]
 pas-model = { path = "../../core/model" }
+pas-journal = { path = "../../core/journal" }
+# Only for the key that signs the journal of the scenario.
+ed25519-dalek = { version = "3.0.0", default-features = false }
 
 [dev-dependencies]
 # Validates the encoded states against the CDDL of the specification.

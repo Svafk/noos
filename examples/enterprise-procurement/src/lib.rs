@@ -10,7 +10,12 @@
 //! right. [`next_action`] shows that a runtime can decide what to do next
 //! from the typed fields alone: it reads no text.
 //!
+//! [`journal`] holds the entries behind those states, and [`signed`] writes
+//! them to a signed journal and reads them back.
+//!
 //! All names, identifiers and amounts are invented.
+
+pub mod signed;
 
 use pas_model::agent::{
     ExecutionProfile, Identity, ModelRef, PolicyRef, Principal, PrincipalId, PrincipalKind,
