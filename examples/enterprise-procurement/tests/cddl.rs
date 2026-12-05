@@ -160,8 +160,8 @@ fn the_choices_the_scenario_does_not_use_match_the_schema() {
     }
     let mut denied = state.execution.approvals[0].clone();
     denied.id.0 = 2;
-    denied.requested_at = JournalSeq(9);
-    denied.decision = Decision::Denied { at: JournalSeq(10) };
+    denied.requested_at = JournalSeq(12);
+    denied.decision = Decision::Denied { at: JournalSeq(13) };
     denied.expires_at = None;
     state.execution.approvals.push(denied);
 
@@ -169,8 +169,8 @@ fn the_choices_the_scenario_does_not_use_match_the_schema() {
     // approval.
     let template = state.transactions.effects[1].clone();
     for (offset, status) in [
-        EffectStatus::Failed { at: JournalSeq(10) },
-        EffectStatus::Compensated { at: JournalSeq(10) },
+        EffectStatus::Failed { at: JournalSeq(13) },
+        EffectStatus::Compensated { at: JournalSeq(13) },
         EffectStatus::NeedsHuman,
     ]
     .into_iter()
@@ -178,7 +178,7 @@ fn the_choices_the_scenario_does_not_use_match_the_schema() {
     {
         let mut effect = template.clone();
         effect.key.0[15] = b'a' + offset as u8;
-        effect.intent_at = JournalSeq(8 + offset as u64);
+        effect.intent_at = JournalSeq(10 + offset as u64);
         effect.status = status;
         state.transactions.effects.push(effect);
     }
@@ -188,7 +188,7 @@ fn the_choices_the_scenario_does_not_use_match_the_schema() {
     let sources = [
         Source::Tool {
             tool: ToolId::new("erp.budget.read"),
-            result: JournalSeq(8),
+            result: JournalSeq(10),
         },
         Source::Import {
             from: AgentId([7; 32]),
@@ -201,7 +201,7 @@ fn the_choices_the_scenario_does_not_use_match_the_schema() {
         fact.kind = FactKind::Procedural;
         fact.origin = Origin::Observed;
         fact.source = source;
-        fact.recorded_at = JournalSeq(9);
+        fact.recorded_at = JournalSeq(12);
         fact.valid_to = Some(Timestamp(1_796_990_400_000));
         state.memory.facts.push(fact);
     }
@@ -215,7 +215,7 @@ fn the_choices_the_scenario_does_not_use_match_the_schema() {
     .enumerate()
     {
         state.memory.facts[index].retired = Some(Retirement {
-            at: JournalSeq(10),
+            at: JournalSeq(13),
             reason,
             superseded_by: (index == 0).then_some(FactId(2)),
         });

@@ -55,7 +55,7 @@ fn a_submission_under_another_grant_than_the_approved_one() {
 #[test]
 fn an_approval_granted_after_the_submission_was_announced() {
     let mut forged = submitting();
-    forged.execution.approvals[0].decision = Decision::Granted { at: JournalSeq(12) };
+    forged.execution.approvals[0].decision = Decision::Granted { at: JournalSeq(15) };
     assert_eq!(broken(&forged), IntegrityRule::ApprovalRequired);
 }
 
@@ -65,16 +65,16 @@ fn a_second_submission_under_a_used_approval() {
     let mut replayed = submitting();
     let mut second = replayed.transactions.effects[2].clone();
     second.key.0[15] = b'2';
-    second.intent_at = JournalSeq(13);
-    replayed.as_of = JournalSeq(13);
+    second.intent_at = JournalSeq(16);
+    replayed.as_of = JournalSeq(16);
     replayed.transactions.effects.push(second);
     assert_eq!(broken(&replayed), IntegrityRule::ApprovalRequired);
 
     // Once the first attempt is known to have failed and the approval names
     // the second one, the state is valid.
-    replayed.transactions.effects[2].status = EffectStatus::Failed { at: JournalSeq(13) };
-    replayed.transactions.effects[3].intent_at = JournalSeq(14);
-    replayed.as_of = JournalSeq(14);
+    replayed.transactions.effects[2].status = EffectStatus::Failed { at: JournalSeq(16) };
+    replayed.transactions.effects[3].intent_at = JournalSeq(17);
+    replayed.as_of = JournalSeq(17);
     let second_key = replayed.transactions.effects[3].key;
     replayed.execution.approvals[0].used_by = Some(second_key);
     replayed.execution.plan[3].status = StepStatus::Started { effect: second_key };
@@ -90,9 +90,9 @@ fn a_second_submission_after_the_first_was_settled_and_dropped() {
     replayed.check().unwrap();
 
     first.key.0[15] = b'2';
-    first.intent_at = JournalSeq(16);
+    first.intent_at = JournalSeq(19);
     first.status = EffectStatus::Intended;
-    replayed.as_of = JournalSeq(16);
+    replayed.as_of = JournalSeq(19);
     replayed.transactions.effects.push(first);
     assert_eq!(broken(&replayed), IntegrityRule::ApprovalRequired);
 }
@@ -216,7 +216,7 @@ fn journal_positions_out_of_order() {
 
     // An approval that was decided before it was requested.
     let mut forged = submitting();
-    forged.execution.approvals[0].requested_at = JournalSeq(11);
+    forged.execution.approvals[0].requested_at = JournalSeq(14);
     assert_eq!(broken(&forged), IntegrityRule::JournalOrder);
 }
 
@@ -279,7 +279,7 @@ fn an_effect_without_the_authority_for_it() {
 
     // Under a grant that was revoked before the intent.
     let mut forged = submitting();
-    forged.capabilities.grants[1].revoked_at = Some(JournalSeq(11));
+    forged.capabilities.grants[1].revoked_at = Some(JournalSeq(14));
     assert_eq!(broken(&forged), IntegrityRule::EffectAuthority);
 
     // A write under no grant at all, approved as such.
@@ -310,9 +310,8 @@ fn an_effect_without_the_authority_for_it() {
 #[test]
 fn a_started_step_without_an_open_effect() {
     let mut forged = submitting();
-    forged.transactions.effects[2].status = EffectStatus::Confirmed { at: JournalSeq(12) };
-    forged.as_of = JournalSeq(13);
-    forged.transactions.effects[2].status = EffectStatus::Confirmed { at: JournalSeq(13) };
+    forged.as_of = JournalSeq(16);
+    forged.transactions.effects[2].status = EffectStatus::Confirmed { at: JournalSeq(16) };
     assert_eq!(broken(&forged), IntegrityRule::StartedStep);
 }
 

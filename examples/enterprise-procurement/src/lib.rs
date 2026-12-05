@@ -20,7 +20,9 @@ use pas_model::authority::{
     Binding, Budget, BudgetId, Capabilities, CredentialRef, Grant, GrantId, Quantity, Resources,
     ToolId, ToolRef, Unit,
 };
-use pas_model::effect::{Effect, EffectStatus, ToolCall, Transactions};
+use pas_model::effect::{
+    Effect, EffectStatus, Message, Part, ResultStatus, Role, ToolCall, ToolResult, Transactions,
+};
 use pas_model::memory::{
     ArtefactRef, ChunkUnit, Chunking, Corpus, Disposition, EmbeddingRecipe, Fact, FactId, FactKind,
     Handle, HandleKind, Memory, Metric, Observation, Origin, Rebuildable, Recipe, Source, World,
@@ -31,8 +33,8 @@ use pas_model::task::{
     GoalStatus, Instruction, Intent, Rule, Step, StepId, StepStatus,
 };
 use pas_model::{
-    AgentId, Digest, EffectClass, IdempotencyKey, JournalSeq, SCHEMA_VERSION, State, Timestamp,
-    Value,
+    AgentId, Digest, EffectClass, IdempotencyKey, JournalSeq, Record, SCHEMA_VERSION, State,
+    Timestamp, Value,
 };
 
 /// The point of the scenario at which the state is captured.
@@ -68,6 +70,17 @@ impl Point {
             Point::AwaitingApproval => "awaiting-approval",
             Point::DuringSubmission => "during-submission",
             Point::Completed => "completed",
+        }
+    }
+
+    /// The sequence number of the last journal entry the state at this
+    /// point reflects.
+    pub const fn as_of(self) -> u64 {
+        match self {
+            Point::BeforeApproval => 12,
+            Point::AwaitingApproval => 13,
+            Point::DuringSubmission => 15,
+            Point::Completed => 18,
         }
     }
 }
@@ -128,14 +141,37 @@ pub fn submit_call() -> ToolCall {
     }
 }
 
-fn read_effect(key: &[u8; 16], tool: &str, step: u32, intent: u64, result: u64) -> Effect {
-    let call = ToolCall {
+/// The idempotency key of reading the requisition.
+pub const READ_KEY: IdempotencyKey = IdempotencyKey(*b"PR-1042/read/001");
+
+/// The idempotency key of the budget check.
+pub const BUDGET_KEY: IdempotencyKey = IdempotencyKey(*b"PR-1042/budget/1");
+
+fn read_call(tool: &str, step: u32) -> ToolCall {
+    ToolCall {
         tool: ToolId::new(tool),
         schema: schema_of(tool),
         args: Value::map([("requisition", Value::text("PR-1042"))]),
         step: Some(StepId(step)),
         grant: Some(GrantId(1)),
-    };
+    }
+}
+
+fn audit_call() -> ToolCall {
+    ToolCall {
+        tool: ToolId::new(TOOL_AUDIT),
+        schema: schema_of(TOOL_AUDIT),
+        args: Value::map([
+            ("requisition", Value::text("PR-1042")),
+            ("erp_number", Value::text("4500012345")),
+        ]),
+        step: Some(StepId(5)),
+        grant: Some(GrantId(2)),
+    }
+}
+
+fn read_effect(key: &[u8; 16], tool: &str, step: u32, intent: u64, result: u64) -> Effect {
+    let call = read_call(tool, step);
     Effect {
         key: IdempotencyKey(*key),
         tool: ToolId::new(tool),
@@ -178,29 +214,20 @@ pub const AUDIT_KEY: IdempotencyKey = IdempotencyKey(*b"PR-1042/audit/01");
 /// The state after the submission was confirmed and the audit record
 /// written, from the state in which the submission was announced.
 fn completed_state(mut state: State) -> State {
-    state.as_of = JournalSeq(15);
+    state.as_of = JournalSeq(18);
     state.intent.goals[0].status = GoalStatus::Achieved;
-    state.execution.plan[3].status = done(13);
-    state.execution.plan[4].status = done(15);
+    state.execution.plan[3].status = done(16);
+    state.execution.plan[4].status = done(18);
     state.execution.cursor = None;
-    state.transactions.effects[2].status = EffectStatus::Confirmed { at: JournalSeq(13) };
-    let audit = ToolCall {
-        tool: ToolId::new(TOOL_AUDIT),
-        schema: schema_of(TOOL_AUDIT),
-        args: Value::map([
-            ("requisition", Value::text("PR-1042")),
-            ("erp_number", Value::text("4500012345")),
-        ]),
-        step: Some(StepId(5)),
-        grant: Some(GrantId(2)),
-    };
+    state.transactions.effects[2].status = EffectStatus::Confirmed { at: JournalSeq(16) };
+    let audit = audit_call();
     state.transactions.effects.push(Effect {
         key: AUDIT_KEY,
         tool: ToolId::new(TOOL_AUDIT),
         class: EffectClass::Idempotent,
         call: audit.digest(),
-        intent_at: JournalSeq(14),
-        status: EffectStatus::Confirmed { at: JournalSeq(15) },
+        intent_at: JournalSeq(17),
+        status: EffectStatus::Confirmed { at: JournalSeq(18) },
         step: Some(StepId(5)),
         grant: Some(GrantId(2)),
         cost: None,
@@ -209,7 +236,7 @@ fn completed_state(mut state: State) -> State {
         service: "erp.example.org".into(),
         kind: HandleKind::Record,
         id: "4500012345".into(),
-        result: JournalSeq(13),
+        result: JournalSeq(16),
         disposition: Disposition::Carried,
     });
     state.resources.budgets[0].consumed = TOTAL_CENTS as u64;
@@ -218,34 +245,25 @@ fn completed_state(mut state: State) -> State {
 
 /// The state of the agent at the given point.
 ///
-/// The journal behind it: entries 1 to 4 set the goal, the instruction, the
-/// constraints and the grants; 5 and 6 are the intent and result of reading
-/// the requisition; 7 and 8 those of the budget check; 9 records a fact; 10
-/// is the approval request; 11 the approval; 12 the intent to submit; 13 its
-/// result; 14 and 15 the intent and result of the audit record.
+/// The journal behind it is [`journal`].
 pub fn state(point: Point) -> State {
     let requester = PrincipalId::new(REQUESTER);
     let approver = PrincipalId::new(APPROVER);
     let operator = PrincipalId::new(OPERATOR);
 
-    let as_of = match point {
-        Point::BeforeApproval => 9,
-        Point::AwaitingApproval => 10,
-        Point::DuringSubmission => 12,
-        Point::Completed => 15,
-    };
+    let as_of = point.as_of();
 
     let approval = |decision, used_by| Approval {
         id: ApprovalId(1),
         step: SUBMIT_STEP,
         approver: approver.clone(),
         call: submit_call(),
-        requested_at: JournalSeq(10),
+        requested_at: JournalSeq(13),
         decision,
         expires_at: Some(Timestamp(1_796_472_000_000)),
         used_by,
     };
-    let granted = Decision::Granted { at: JournalSeq(11) };
+    let granted = Decision::Granted { at: JournalSeq(14) };
     let approvals = match point {
         Point::BeforeApproval => vec![],
         Point::AwaitingApproval => vec![approval(Decision::Pending, None)],
@@ -258,12 +276,12 @@ pub fn state(point: Point) -> State {
         return completed_state(state(Point::DuringSubmission));
     }
     let plan = vec![
-        step(1, "Read the requisition", call(TOOL_READ), done(6), &[]),
+        step(1, "Read the requisition", call(TOOL_READ), done(8), &[]),
         step(
             2,
             "Check the cost centre's budget",
             call(TOOL_BUDGET),
-            done(8),
+            done(10),
             &[1],
         ),
         step(
@@ -271,7 +289,7 @@ pub fn state(point: Point) -> State {
             "Obtain the finance approver's approval",
             Action::AwaitApproval { of: SUBMIT_STEP },
             if submitting {
-                done(11)
+                done(14)
             } else {
                 StepStatus::Pending
             },
@@ -298,8 +316,8 @@ pub fn state(point: Point) -> State {
     ];
 
     let mut effects = vec![
-        read_effect(b"PR-1042/read/001", TOOL_READ, 1, 5, 6),
-        read_effect(b"PR-1042/budget/1", TOOL_BUDGET, 2, 7, 8),
+        read_effect(&READ_KEY.0, TOOL_READ, 1, 7, 8),
+        read_effect(&BUDGET_KEY.0, TOOL_BUDGET, 2, 9, 10),
     ];
     if submitting {
         effects.push(Effect {
@@ -307,7 +325,7 @@ pub fn state(point: Point) -> State {
             tool: ToolId::new(TOOL_SUBMIT),
             class: EffectClass::Idempotent,
             call: submit_call().digest(),
-            intent_at: JournalSeq(12),
+            intent_at: JournalSeq(15),
             status: EffectStatus::Intended,
             step: Some(SUBMIT_STEP),
             grant: Some(GrantId(2)),
@@ -383,7 +401,7 @@ pub fn state(point: Point) -> State {
                     source: Source::Principal {
                         id: requester.clone(),
                     },
-                    recorded_at: JournalSeq(2),
+                    recorded_at: JournalSeq(6),
                     valid_from: None,
                     valid_to: None,
                     retired: None,
@@ -394,8 +412,8 @@ pub fn state(point: Point) -> State {
                     content: "PR-1042 was within the available budget of CC-204 when checked."
                         .into(),
                     origin: Origin::Inferred,
-                    source: Source::Model { at: JournalSeq(9) },
-                    recorded_at: JournalSeq(9),
+                    source: Source::Model { at: JournalSeq(11) },
+                    recorded_at: JournalSeq(12),
                     valid_from: Some(Timestamp(1_796_385_600_000)),
                     valid_to: None,
                     retired: None,
@@ -418,7 +436,7 @@ pub fn state(point: Point) -> State {
                         overlap: 0,
                     },
                 }),
-                as_of: JournalSeq(9),
+                as_of: JournalSeq(12),
             }],
         },
         world: World {
@@ -430,7 +448,7 @@ pub fn state(point: Point) -> State {
                         ("minor_units", Value::Int(1_250_000)),
                     ]),
                     observed_at: Timestamp(1_796_385_600_000),
-                    result: JournalSeq(8),
+                    result: JournalSeq(10),
                     stale_after: Some(Timestamp(1_796_472_000_000)),
                 },
                 Observation {
@@ -449,7 +467,7 @@ pub fn state(point: Point) -> State {
                         ),
                     ]),
                     observed_at: Timestamp(1_796_385_500_000),
-                    result: JournalSeq(6),
+                    result: JournalSeq(8),
                     stale_after: None,
                 },
             ],
@@ -458,7 +476,7 @@ pub fn state(point: Point) -> State {
                 service: "erp.example.org".into(),
                 kind: HandleKind::Record,
                 id: "PR-1042".into(),
-                result: JournalSeq(6),
+                result: JournalSeq(8),
                 disposition: Disposition::Carried,
             }],
         },
@@ -491,7 +509,7 @@ pub fn state(point: Point) -> State {
                     capability: "erp.requisition.write".into(),
                     tools: vec![ToolId::new(TOOL_AUDIT), ToolId::new(TOOL_SUBMIT)],
                     grantor: requester.clone(),
-                    granted_at: JournalSeq(4),
+                    granted_at: JournalSeq(5),
                     binding: Binding::Agent,
                     credential: CredentialRef {
                         issuer: "https://idp.example.org".into(),
@@ -563,6 +581,164 @@ pub fn state(point: Point) -> State {
             },
         ],
     }
+}
+
+/// What the state model reads from one entry of the agent's journal.
+///
+/// The frame, the signature and the link of an entry belong to the journal
+/// and are not shown here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// A message.
+    Message(Message),
+    /// The intent to call a tool.
+    Intent {
+        /// The key the effect is attempted under.
+        key: IdempotencyKey,
+        /// The declared effect class of the tool.
+        class: EffectClass,
+        /// The call.
+        call: ToolCall,
+    },
+    /// The result of a tool call.
+    Result {
+        /// The key of the intent it answers.
+        key: IdempotencyKey,
+        /// The sequence number of that intent.
+        intent: JournalSeq,
+        /// What the tool returned.
+        result: ToolResult,
+    },
+    /// A memory fact.
+    Fact(Fact),
+    /// A grant.
+    Grant(Grant),
+    /// An entry the state model does not read.
+    Other,
+}
+
+impl Entry {
+    /// The entry as the state model reads it.
+    pub fn record(&self) -> Record<'_> {
+        match self {
+            Entry::Message(message) => Record::Message(message),
+            Entry::Intent { key, class, call } => Record::Intent {
+                key: *key,
+                class: *class,
+                call,
+            },
+            Entry::Result {
+                key,
+                intent,
+                result,
+            } => Record::Result {
+                key: *key,
+                intent: *intent,
+                result,
+            },
+            Entry::Fact(fact) => Record::Fact(fact),
+            Entry::Grant(grant) => Record::Grant(grant),
+            Entry::Other => Record::Other,
+        }
+    }
+}
+
+fn said(by: &str, text: &str) -> Entry {
+    Entry::Message(Message {
+        role: Role::Principal,
+        from: Some(PrincipalId::new(by)),
+        parts: vec![Part::Text(text.into())],
+    })
+}
+
+fn agent_said(text: &str) -> Entry {
+    Entry::Message(Message {
+        role: Role::Agent,
+        from: None,
+        parts: vec![Part::Text(text.into())],
+    })
+}
+
+fn intent(key: IdempotencyKey, class: EffectClass, call: ToolCall) -> Entry {
+    Entry::Intent { key, class, call }
+}
+
+fn succeeded(key: IdempotencyKey, intent: u64, value: Value) -> Entry {
+    Entry::Result {
+        key,
+        intent: JournalSeq(intent),
+        result: ToolResult {
+            status: ResultStatus::Succeeded,
+            value,
+            artefacts: vec![],
+        },
+    }
+}
+
+/// The journal of the agent up to the given point: the entry with sequence
+/// number *n* is at index *n*.
+///
+/// | Entry | Content |
+/// | --- | --- |
+/// | 0 | schema declaration |
+/// | 1 | the operator's instruction |
+/// | 2 | the requester's request, which sets the goal |
+/// | 3 | the operator's constraints |
+/// | 4, 5 | the two grants |
+/// | 6 | a fact the requester provided |
+/// | 7, 8 | intent and result of reading the requisition |
+/// | 9, 10 | intent and result of the budget check |
+/// | 11 | the agent's assessment |
+/// | 12 | the fact inferred from it |
+/// | 13 | the approval request |
+/// | 14 | the approval |
+/// | 15, 16 | intent and result of the submission |
+/// | 17, 18 | intent and result of the audit record |
+pub fn journal(point: Point) -> Vec<Entry> {
+    let start = state(Point::BeforeApproval);
+    let instruction = &start.intent.instructions[0];
+    let grants = &start.capabilities.grants;
+    let facts = &start.memory.facts;
+    let observed = |subject: &str| {
+        start
+            .world
+            .observations
+            .iter()
+            .find(|observation| observation.subject == subject)
+            .map(|observation| observation.value.clone())
+            .unwrap_or(Value::Null)
+    };
+
+    let mut entries = vec![
+        Entry::Other,
+        said(OPERATOR, &instruction.text),
+        said(REQUESTER, "Please process purchase requisition PR-1042."),
+        said(
+            OPERATOR,
+            "Submissions need the finance approver's approval and stay within the budget.",
+        ),
+        Entry::Grant(grants[0].clone()),
+        Entry::Grant(grants[1].clone()),
+        Entry::Fact(facts[0].clone()),
+        intent(READ_KEY, EffectClass::PureRead, read_call(TOOL_READ, 1)),
+        succeeded(READ_KEY, 7, observed("erp:requisition/PR-1042")),
+        intent(BUDGET_KEY, EffectClass::PureRead, read_call(TOOL_BUDGET, 2)),
+        succeeded(BUDGET_KEY, 9, observed("erp:cost-centre/CC-204/available")),
+        agent_said("The available budget of CC-204 covers PR-1042."),
+        Entry::Fact(facts[1].clone()),
+        agent_said("Requesting approval to submit PR-1042."),
+        said(APPROVER, "Approved."),
+        intent(SUBMIT_KEY, EffectClass::Idempotent, submit_call()),
+        succeeded(
+            SUBMIT_KEY,
+            15,
+            Value::map([("erp_number", Value::text("4500012345"))]),
+        ),
+        intent(AUDIT_KEY, EffectClass::Idempotent, audit_call()),
+        succeeded(AUDIT_KEY, 17, Value::Null),
+    ];
+    entries.truncate(point.as_of() as usize + 1);
+    entries
 }
 
 /// What a runtime that resumes the agent does next.

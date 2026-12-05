@@ -15,6 +15,8 @@ extern crate alloc;
 #[cfg(feature = "alloc")]
 pub mod agent;
 #[cfg(feature = "alloc")]
+pub mod agreement;
+#[cfg(feature = "alloc")]
 pub mod authority;
 #[cfg(feature = "alloc")]
 pub mod check;
@@ -31,6 +33,8 @@ pub mod task;
 #[cfg(feature = "alloc")]
 pub mod value;
 
+#[cfg(feature = "alloc")]
+pub use agreement::{AgreementRule, Record};
 #[cfg(feature = "alloc")]
 pub use check::IntegrityRule;
 #[cfg(feature = "alloc")]
