@@ -14,7 +14,8 @@ alloc = ["minicbor/alloc"]
 
 [dependencies]
 minicbor = { version = "2.3.1", default-features = false, features = ["derive"] }
-sha2 = { version = "0.11.3", default-features = false }
+pas-cbor = { path = "../cbor" }
+sha2 ={ version = "0.11.3", default-features = false }
 
 [lints]
 workspace = true

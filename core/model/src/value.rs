@@ -22,7 +22,7 @@ use minicbor::{Decode, Encode};
 
 /// Nesting depth beyond which a value is rejected, so that hostile input
 /// cannot exhaust the stack.
-pub const MAX_DEPTH: usize = 32;
+pub const MAX_DEPTH: usize = 8;
 
 /// A structured value.
 #[derive(Clone, Debug, PartialEq, Eq)]

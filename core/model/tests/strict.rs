@@ -31,7 +31,7 @@ where
     T: minicbor::Decode<'b, ()> + minicbor::Encode<()> + core::fmt::Debug,
 {
     match decode_strict::<T>(bytes) {
-        Err(StrictError::NotCanonical { .. }) => {}
+        Err(StrictError::NotCanonical { .. } | StrictError::NotDeterministic(_)) => {}
         other => panic!("expected a non-canonical rejection, got {other:?}"),
     }
 }
@@ -50,6 +50,14 @@ fn the_shared_primitives_have_fixed_encodings() {
     assert_eq!(encode(&EffectClass::Idempotent), [0x01]);
     assert_eq!(encode(&EffectClass::Compensable), [0x02]);
     assert_eq!(encode(&EffectClass::AtMostOnce), [0x03]);
+    for code in 0..=4 {
+        let class = EffectClass::from_code(code);
+        assert_eq!(class.is_some(), code < 4);
+        if let Some(class) = class {
+            assert_eq!(encode(&class), [class.code()]);
+        }
+    }
+    assert!(!EffectClass::UNDECLARED.retryable());
     // Digests and keys are byte strings of a fixed length.
     let digest = encode(&Digest([0xab; 32]));
     assert_eq!(digest[..2], [0x58, 0x20]);

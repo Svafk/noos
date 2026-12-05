@@ -11,6 +11,11 @@
 //! The comparison writes into the input instead of a buffer, so it does not
 //! allocate.
 //!
+//! Before that, the input passes `pas_cbor::validate`, the acceptance test
+//! of the journal for anything that is hashed or signed. The two checks
+//! overlap on purpose: they share no code, and an input on which they
+//! disagree is a defect in one of them.
+//!
 //! This check accepts or rejects bytes as a value of the schema. It is not a
 //! signature check: signatures are verified over the stored bytes.
 
@@ -22,6 +27,9 @@ use minicbor::{Decode, Decoder, Encode, Encoder};
 /// Why [`decode_strict`] rejected its input.
 #[derive(Debug)]
 pub enum StrictError {
+    /// The input is not one deterministically encoded data item, by the
+    /// rules that apply to everything that is hashed or signed.
+    NotDeterministic(pas_cbor::Error),
     /// The input is not a value of the expected type.
     Malformed(minicbor::decode::Error),
     /// The input decodes, but is not the one valid encoding of the value. It
@@ -36,6 +44,9 @@ pub enum StrictError {
 impl fmt::Display for StrictError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StrictError::NotDeterministic(error) => {
+                write!(f, "input is not deterministic CBOR: {error:?}")
+            }
             StrictError::Malformed(error) => write!(f, "malformed input: {error}"),
             StrictError::NotCanonical { offset } => {
                 write!(f, "input is not the canonical encoding (offset {offset})")
@@ -78,6 +89,7 @@ pub fn decode_strict<'b, T>(bytes: &'b [u8]) -> Result<T, StrictError>
 where
     T: Decode<'b, ()> + Encode<()>,
 {
+    pas_cbor::validate(bytes).map_err(StrictError::NotDeterministic)?;
     let value: T = Decoder::new(bytes)
         .decode()
         .map_err(StrictError::Malformed)?;

@@ -124,6 +124,31 @@ pub enum EffectClass {
 }
 
 impl EffectClass {
+    /// The class of a tool that declares none. What is not known to be
+    /// repeatable is never repeated automatically.
+    pub const UNDECLARED: EffectClass = EffectClass::AtMostOnce;
+
+    /// The integer the class is encoded as.
+    pub const fn code(self) -> u8 {
+        match self {
+            EffectClass::PureRead => 0,
+            EffectClass::Idempotent => 1,
+            EffectClass::Compensable => 2,
+            EffectClass::AtMostOnce => 3,
+        }
+    }
+
+    /// The class an integer encodes, if it encodes one.
+    pub const fn from_code(code: u8) -> Option<EffectClass> {
+        match code {
+            0 => Some(EffectClass::PureRead),
+            1 => Some(EffectClass::Idempotent),
+            2 => Some(EffectClass::Compensable),
+            3 => Some(EffectClass::AtMostOnce),
+            _ => None,
+        }
+    }
+
     /// Whether a runtime may repeat an attempt without asking a human.
     pub const fn retryable(self) -> bool {
         !matches!(self, EffectClass::AtMostOnce)

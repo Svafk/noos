@@ -727,6 +727,7 @@ name = "pas-model"
 version = "0.0.0"
 dependencies = [
  "minicbor",
+ "pas-cbor",
  "sha2 0.11.3",
 ]
 
