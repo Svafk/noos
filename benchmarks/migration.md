@@ -31,21 +31,38 @@ for i in 1 2 3 4 5; do
 done
 ```
 
-`during-submission` runs in two cases (the ERP committed, and the call never
-reached it), so it has ten runs; the other points have five.
+`during-submission` runs in two cases: the ERP committed the submission and
+its answer was lost (`LoseReply`, N-DUP-01), and the call never reached the
+ERP (`NeverArrives`). Each line the tests print names its case.
 
 ## Results
 
-Apple M4, macOS, rustc 1.98.1, Stoolap with `sync_mode=full`, at commit
-`cdaa4a3` plus this change.
+Apple M4, macOS, rustc 1.98.1, Stoolap with `sync_mode=full`.
+
+The node writes its state to a snapshot file, with `fsync` and rename,
+before each call after its journal has grown (`pas-node restart` reads
+it). The first table is with the snapshot, at this change on `2f5aeea`. The
+second is `2f5aeea` itself, without the snapshot, run in the same session
+with the same command.
 
 | Point | Package (bytes) | Fence to first action, median (ms) | Range (ms) | Runs |
 | --- | --- | --- | --- | --- |
-| before-approval | 7,609 | 177.2 | 158.4 – 263.6 | 5 |
-| awaiting-approval | 8,058 | 159.4 | 155.6 – 268.8 | 5 |
-| during-submission | 8,823 | 259.4 | 153.4 – 276.0 | 10 |
+| before-approval | 7,609 | 216.8 | 209.5 – 237.2 | 5 |
+| awaiting-approval | 8,058 | 195.8 | 189.4 – 268.9 | 5 |
+| during-submission, `LoseReply` | 8,823 | 199.9 | 192.6 – 360.4 | 5 |
+| during-submission, `NeverArrives` | 8,823 | 190.3 | 179.4 – 241.2 | 5 |
 
-The times fall into two groups, near 160 ms and near 260 ms, at every
-point; what puts a run in one group or the other was not measured. The
-package grows with the journal: each point carries the entries of the
-previous one and more.
+Without the snapshot (`2f5aeea`):
+
+| Point | Package (bytes) | Fence to first action, median (ms) | Range (ms) | Runs |
+| --- | --- | --- | --- | --- |
+| before-approval | 7,609 | 161.7 | 150.8 – 314.1 | 5 |
+| awaiting-approval | 8,058 | 202.5 | 147.2 – 225.5 | 5 |
+| during-submission, `LoseReply` | 8,823 | 251.2 | 147.1 – 273.4 | 5 |
+| during-submission, `NeverArrives` | 8,823 | 174.8 | 148.0 – 348.1 | 5 |
+
+The ranges of the two overlap at every point, and five runs do not show
+whether the snapshot costs anything here. An earlier run at `cdaa4a3`
+found the times in two groups, near 160 ms and near 260 ms; what puts a run
+in one group or the other was not measured. The package grows with the
+journal: each point carries the entries of the previous one and more.

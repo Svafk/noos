@@ -58,9 +58,12 @@ the number of entries the writer reports, not by time.
 
 ## Cases run by a migration between two processes
 
-`migration/tests/migration.rs` starts a source and a destination node as two
-processes, each with its own Stoolap directory, and serves both from the
-testbed. After every completed migration it checks: the ERP holds exactly
+`migration/tests/migration.rs` and `migration/tests/faults.rs` start a
+source and a destination node as two processes, each with its own Stoolap
+directory, and serve both from the testbed (`migration/tests/common`). A
+test reads how a node ended from its exit status and from its last line,
+`outcome: …` (for example `refused replayed`; `adapters/reference/src/cli.rs`
+lists them). After every completed migration the tests check: the ERP holds exactly
 one requisition and one audit record; the approval was asked of the approver
 once and granted by it; the authority's record is `Active` in epoch 2 with
 the destination as writer and instance; the source's submission under its
@@ -71,10 +74,12 @@ passes the integrity rules and agrees with the journal.
 
 | Case | Test | State |
 | --- | --- | --- |
-| N-FLT-08 | `n_flt_08_migrates_before_approval`, `n_flt_08_migrates_while_approval_is_pending`, `n_flt_08_migrates_during_a_submission_that_never_reached_the_erp`, and N-DUP-01 for the third point; the approval is given only after the source has left | Runs, first series only |
+| N-FLT-08 | First series: `n_flt_08_migrates_before_approval`, `n_flt_08_migrates_while_approval_is_pending`, `n_flt_08_migrates_during_a_submission_that_never_reached_the_erp`, and N-DUP-01 for the third point; the approval is given only after the source has left. Second series (`faults.rs`): the source is killed with `SIGKILL` when the ERP has committed the submission and before the answer reaches it; started again, it migrates with the submission's intent open (`n_flt_08_a_source_killed_after_the_erp_committed_migrates_when_started_again`), or, the twin, finishes the plan itself (`…_finishes_when_started_again`); the ERP holds one requisition either way | Runs |
 | N-DUP-01 | `n_dup_01_migrates_after_the_erp_committed_without_a_journaled_result`: the ERP made the submission and its answer was lost; the destination finds it by key | Runs |
-| N-RPL-01 | `n_rpl_01_a_package_accepted_before_is_refused`: the destination journals its acceptance and stops before reporting it, so the authority's head is still the package's; the same file again is refused as `Replayed` and the journal does not grow. The first presentation is the twin | Runs |
-| N-RBK-02 | `n_rbk_02_a_package_at_an_epoch_already_accepted_is_refused`: as N-RPL-01, then the same contents sealed again by the source with a new identifier, which `open` accepts against the authority's head, are refused as `NotNewer` | Runs |
+| N-RPL-01 | `n_rpl_01_a_package_accepted_before_is_refused`: the destination journals its acceptance and stops before reporting it, so the authority's head is still the package's; the same file again is refused (`refused replayed`) and the journal does not grow. The first presentation is the twin | Runs |
+| N-RBK-02 | `n_rbk_02_a_package_at_an_epoch_already_accepted_is_refused`: as N-RPL-01, then the same contents sealed again by the source with a new identifier, which `open` accepts against the authority's head, are refused (`refused not-newer`) | Runs |
+| N-FLT-03 | `faults.rs`: the source stopped after each of its three boundaries (`quiescence`, `fence`, `handover`) and the destination after each of its seven (`store`, `verify`, `import`, `activate`, `accept`, `rebind`, `reconcile`), one run each, then started again with `pas-node restart`; every run ends as a completed migration, and a destination started once more changes nothing at the ERP. The destination's runs migrate during the submission whose answer was lost, so the last stops fall before and after the reconciliation. `n_flt_03_a_destination_killed_at_the_activation_is_left_as_the_stop_leaves_it` kills the destination with `SIGKILL` once the authority has accepted its activation and compares what is left with the stop at `activate` | Runs |
+| N-FLT-01 | `n_flt_01_a_source_killed_after_the_handover_began_delivers_again_and_one_holder_remains`: the source is killed with `SIGKILL` once the authority has begun the handover; no instance holds the lease and the ERP sees nothing until the source, started again, seals and delivers again; after the migration a further restart of the source finds the lease taken (`superseded`), the package is refused, and the ERP is unchanged. The twin, `…_may_abort_instead`, aborts on restart and finishes in epoch 3 | Runs |
 | N-FLT-07 | `n_flt_07_a_half_written_package_is_not_taken_and_a_full_one_is_taken_once`: half a package, with a third of one left as a temporary file in the destination's directory, is refused and leaves no journal and no acceptance; the complete file is then taken, and taken only once | Runs |
 | N-FLT-02 | `an_aborted_handover_leaves_the_source_writing_and_the_destination_stale`: the source aborts after writing the package; a renewal without the certified transfer is refused as `WrongEntry`, the one with it is taken (epoch 3, head past the transfer); the destination process refuses the package and its late `Activate` is refused as `StaleEpoch` | Runs, with the lease-side test below |
 
@@ -89,6 +94,22 @@ Two of these are covered with a limit:
   accept`). Once that renewal is taken, the authority's head has moved on
   and any earlier package is refused by PAS-0002's known-head check before
   the rules of PAS-0003 step 9 are reached.
+
+The fault cases have these limits:
+
+- A stop writes everything before its point and nothing after it, which is
+  what a kill there leaves. Only the stop at `activate` is also run as a
+  kill; elsewhere the kills are where the test needs them (N-FLT-01 and
+  N-FLT-08), not at every boundary.
+- Steps 3 and 4 are one boundary: `pas-migration::suspend` appends the
+  checkpoint and the transfer with no call between them, and the harness
+  can only kill a node while it waits for an answer.
+- A node keeps its state in a snapshot that it writes before every call,
+  with the journal length it matches. A kill between an entry and the next
+  call, which the harness cannot reach, leaves the snapshot one entry
+  behind; the node, started again, then refuses to go on rather than guess.
+- A restarted holder does not know its lease's term; it takes what is left
+  of the lease as its window, which is never longer.
 
 ## Cases bound to the package and to ownership
 
@@ -157,11 +178,8 @@ Three of these cases are covered with a limit:
 
 | Case | Bound to | Waits for |
 | --- | --- | --- |
-| N-RBK-03, N-RBK-05, N-RBK-06, N-DUP-03, N-DUP-04, N-DUP-07, N-DUP-08, N-MEM-03, N-MEM-04, N-INJ-02, N-INJ-03, N-PRIV-01, N-PRIV-04, N-PRIV-05, N-PRIV-06, N-PRIV-07, N-PRIV-09, N-EXF-02, N-EXF-03, N-RPL-07, N-RPL-08, N-CON-03, N-FLT-01, N-FLT-03 | migration | The migration machinery is there (`migration/`, `adapters/reference`); each case needs its own setup: a process killed at a step, a scripted model, a policy (I.6b) |
+| N-RBK-03, N-RBK-05, N-RBK-06, N-DUP-03, N-DUP-04, N-DUP-07, N-DUP-08, N-MEM-03, N-MEM-04, N-INJ-02, N-INJ-03, N-PRIV-01, N-PRIV-04, N-PRIV-05, N-PRIV-06, N-PRIV-07, N-PRIV-09, N-EXF-02, N-EXF-03, N-RPL-07, N-RPL-08, N-CON-03 | migration | The migration machinery is there (`migration/`, `adapters/reference`); each case needs its own setup: a scripted model, a policy, an effect of another class (I.6b) |
 
-N-FLT-08's second series, the source killed right after the ERP commits,
-also waits for I.6b.
-
-Of the 74 cases in the catalogue, 50 run: 20 in this suite (15 bound to the
-journal, 5 to migration), 30 beside the crates they test (N-RBK-01 and
-N-FLT-02 are counted once). 24 wait, all bound to migration.
+Of the 74 cases in the catalogue, 52 run: 22 in this suite (15 bound to the
+journal, 7 to migration), 30 beside the crates they test (N-RBK-01 and
+N-FLT-02 are counted once). 22 wait, all bound to migration.

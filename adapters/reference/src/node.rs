@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use ed25519_dalek::SigningKey;
 use enterprise_procurement::{Entry, Next, Point, next_action};
 use pas_conformance_testbed::wire::{self, Call, Client, Decision, Failure as ErpFailure, Reply};
-use pas_journal::chain::MAX_ENTRY_LEN;
+use pas_journal::chain::{MAX_ENTRY_LEN, Position};
 use pas_journal::entry::Body;
 use pas_journal::envelope::Signer;
 use pas_journal::journal::{Appended, Journal};
 use pas_journal::store::Store;
-use pas_lease::authority::{MAX_CERTIFICATE_LEN, Outcome, Record};
+use pas_lease::authority::{MAX_CERTIFICATE_LEN, Outcome, Record, State as Lease};
 use pas_lease::gateway::{CredentialRequest, GatewayId};
 use pas_lease::holder::Holder;
 use pas_lease::request::{Disposition, Entries, Grants, Instance, Operation, Request};
@@ -29,7 +29,7 @@ use pas_model::memory::Fact;
 use pas_model::task::StepId;
 use pas_model::{AgentId, EffectClass, IdempotencyKey, State, Timestamp, Value};
 use pas_package::records::{Decoded, decode, records};
-use pas_package::{Contents, Destination, Expect};
+use pas_package::{Contents, Destination, Expect, Verified};
 use pas_storage_stoolap::StoolapStore;
 
 use crate::files::{Accepted, write_atomic};
@@ -40,12 +40,17 @@ use crate::scenario;
 #[derive(Debug)]
 pub enum Failure {
     /// The package was refused (PAS-0002 §7 or PAS-0003 step 9).
-    Refused(String),
+    Refused(pas_migration::accept::Error),
     /// A person must decide before the agent can go on: an approval is
     /// pending or denied, or an effect needs a human.
     NeedsHuman(String),
     /// The lease authority refused a request.
     Authority(wire::Refused),
+    /// Started again, the node found that the lease has passed to another
+    /// instance: it may not act for the agent (PAS-0003 §7).
+    Superseded,
+    /// The node stopped where it was asked to (`--stop-after`).
+    Stopped(Stop),
     /// Anything else: storage, the connection, an unexpected answer.
     Other(String),
 }
@@ -57,20 +62,133 @@ impl Failure {
             Failure::Other(_) => 1,
             Failure::Refused(_) => 2,
             Failure::NeedsHuman(_) => 3,
-            Failure::Authority(_) => 4,
+            Failure::Authority(_) | Failure::Superseded => 4,
+            Failure::Stopped(_) => 5,
         }
     }
+
+    /// The outcome line's words for this failure: a kind and, for a
+    /// refusal, the rule, as stable names a test can compare.
+    pub fn outcome(&self) -> String {
+        match self {
+            Failure::Refused(error) => {
+                let name = format!("{error:?}");
+                format!(
+                    "refused {}",
+                    kebab(name.strip_prefix("Package(").unwrap_or(&name))
+                )
+            }
+            Failure::NeedsHuman(_) => "needs-human".into(),
+            Failure::Authority(refused) => format!("authority {}", kebab(&format!("{refused:?}"))),
+            Failure::Superseded => "superseded".into(),
+            Failure::Stopped(stop) => format!("stopped {}", stop.name()),
+            Failure::Other(_) => "failed".into(),
+        }
+    }
+}
+
+/// The leading identifier of a `Debug` text, in lower case with words
+/// joined by hyphens: `NotNewer { .. }` becomes `not-newer`.
+fn kebab(debug: &str) -> String {
+    let mut out = String::new();
+    for c in debug.chars().take_while(char::is_ascii_alphanumeric) {
+        if c.is_ascii_uppercase() && !out.is_empty() {
+            out.push('-');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Failure::Refused(why) => write!(f, "package refused: {why}"),
+            Failure::Refused(why) => write!(f, "package refused: {why:?}"),
             Failure::NeedsHuman(why) => write!(f, "needs a human: {why}"),
             Failure::Authority(refused) => write!(f, "lease authority refused: {refused:?}"),
+            Failure::Superseded => f.write_str("the lease is held by another instance"),
+            Failure::Stopped(stop) => write!(f, "stopped after {}, as asked", stop.name()),
             Failure::Other(why) => f.write_str(why),
         }
     }
+}
+
+/// A point at which `pas-node` stops when `--stop-after` names it: a
+/// boundary of PAS-0003 §3, or one inside a step that writes twice. The
+/// node has written everything before the point and nothing after it, as a
+/// process killed there would leave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// Source, after step 2: the state is saved, nothing of the migration
+    /// is journaled.
+    Quiescence,
+    /// Source, after steps 3 and 4: the checkpoint and the lease transfer
+    /// are journaled; the authority has not seen them.
+    Fence,
+    /// Source, after step 5: the authority accepted the begin handover; no
+    /// package is sealed.
+    Handover,
+    /// Destination, after step 7: the package's bytes are kept.
+    Store,
+    /// Destination, after steps 8 and 9: the package is verified and
+    /// accepted by the rules of PAS-0003 §4; nothing is imported.
+    Verify,
+    /// Destination, after the import of step 10, before the activation.
+    Import,
+    /// Destination, after the activation of step 10, before the package is
+    /// recorded as accepted.
+    Activate,
+    /// Destination, after step 11's entry is journaled, before the renewal
+    /// that reports it.
+    Accept,
+    /// Destination, after step 12.
+    Rebind,
+    /// Destination, after step 13, before the plan goes on.
+    Reconcile,
+}
+
+impl Stop {
+    const ALL: [Stop; 10] = [
+        Stop::Quiescence,
+        Stop::Fence,
+        Stop::Handover,
+        Stop::Store,
+        Stop::Verify,
+        Stop::Import,
+        Stop::Activate,
+        Stop::Accept,
+        Stop::Rebind,
+        Stop::Reconcile,
+    ];
+
+    /// The point's name on the command line.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Stop::Quiescence => "quiescence",
+            Stop::Fence => "fence",
+            Stop::Handover => "handover",
+            Stop::Store => "store",
+            Stop::Verify => "verify",
+            Stop::Import => "import",
+            Stop::Activate => "activate",
+            Stop::Accept => "accept",
+            Stop::Rebind => "rebind",
+            Stop::Reconcile => "reconcile",
+        }
+    }
+
+    /// The point named `name`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|stop| stop.name() == name)
+    }
+}
+
+/// Stops if `stop` is `here`.
+fn pause(stop: Option<Stop>, here: Stop) -> Result<(), Failure> {
+    if stop == Some(here) {
+        return Err(Failure::Stopped(here));
+    }
+    Ok(())
 }
 
 /// A failure of `context`, for `map_err`.
@@ -97,6 +215,9 @@ impl Config {
         self.dir.join(name)
     }
 }
+
+/// The file a node keeps its state in, after the journal length it matches.
+const SNAPSHOT: &str = "snapshot";
 
 /// Where the source stops to migrate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,15 +268,69 @@ pub struct Node<R, W> {
     holder: Option<Holder>,
     scratch: Vec<u8>,
     out: Vec<u8>,
+    /// The journal length the snapshot on disk was taken at.
+    saved: Option<u64>,
+    /// Where to stop, if anywhere.
+    stop: Option<Stop>,
 }
 
 impl<R: Read, W: Write> Node<R, W> {
+    fn new(
+        client: Client<R, W>,
+        config: Config,
+        journal: Journal<StoolapStore>,
+        state: State,
+        signer: SigningKey,
+        stop: Option<Stop>,
+    ) -> Self {
+        Self {
+            client,
+            config,
+            journal,
+            state,
+            signer,
+            holder: None,
+            scratch: vec![0u8; MAX_ENTRY_LEN],
+            out: vec![0u8; MAX_ENTRY_LEN],
+            saved: None,
+            stop,
+        }
+    }
+
     fn agent(&self) -> AgentId {
         self.journal.position().journal
     }
 
+    /// Every call leaves the process here, so the state is saved first: a
+    /// process killed while it waits for an answer leaves a snapshot that
+    /// matches its journal. Each change of the state goes with an entry and
+    /// is made with no call between the two, so at a call the state and the
+    /// journal agree.
     fn call(&mut self, call: &Call) -> Result<Reply, Failure> {
+        self.snapshot()?;
         self.client.call(call).map_err(fail("testbed"))
+    }
+
+    /// Writes the state, and the journal length it matches, to the file
+    /// `snapshot`, if the journal has grown since the last time.
+    fn snapshot(&mut self) -> Result<(), Failure> {
+        let seq = self.journal.position().seq;
+        if self.saved == Some(seq) {
+            return Ok(());
+        }
+        let mut bytes = seq.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&self.state.to_bytes());
+        write_atomic(&self.config.path(SNAPSHOT), &bytes).map_err(fail("snapshot"))?;
+        self.saved = Some(seq);
+        Ok(())
+    }
+
+    /// Stops, with the snapshot written, if `here` is where it was asked to.
+    fn pause(&mut self, here: Stop) -> Result<(), Failure> {
+        if self.stop == Some(here) {
+            self.snapshot()?;
+        }
+        pause(self.stop, here)
     }
 
     fn now(&mut self) -> Result<Timestamp, Failure> {
@@ -380,7 +555,9 @@ impl<R: Read, W: Write> Node<R, W> {
         let said = self.say(&message)?;
         scenario::on_entry(&mut self.state, said);
         // The fact is stamped into the state first, so that the signed
-        // content is the fact the state records.
+        // content is the fact the state records. The time is read before:
+        // between the change of the state and its entry there is no call.
+        let at = self.now()?;
         let recorded = self.journal.position().seq;
         scenario::on_assessment(&mut self.state, said, recorded, fact);
         let stamped: &Fact = self
@@ -390,7 +567,6 @@ impl<R: Read, W: Write> Node<R, W> {
             .last()
             .ok_or_else(|| Failure::Other("fact".into()))?;
         let content = encode(stamped);
-        let at = self.now()?;
         self.append(at, Body::MemoryFact(&content))?;
         Ok(())
     }
@@ -570,7 +746,7 @@ impl<R: Read, W: Write> Node<R, W> {
     fn migrate(&mut self, destination: &Destination, package: &Path) -> Result<u64, Failure> {
         let state = self.state.to_bytes();
         self.save_state()?;
-        let epoch = self.journal.position().epoch;
+        self.pause(Stop::Quiescence)?;
         let at = self.now()?;
         let suspended = pas_migration::suspend(
             &mut self.journal,
@@ -582,7 +758,18 @@ impl<R: Read, W: Write> Node<R, W> {
             &mut self.out,
         )
         .map_err(fail("suspend"))?;
+        self.pause(Stop::Fence)?;
+        self.hand_over(destination, package, suspended.checkpoint)
+    }
 
+    /// Steps 5 and 6, for a journal that ends with the lease transfer to
+    /// `destination` after the checkpoint at `checkpoint`.
+    fn hand_over(
+        &mut self,
+        destination: &Destination,
+        package: &Path,
+        checkpoint: u64,
+    ) -> Result<u64, Failure> {
         let holder = self
             .holder
             .ok_or_else(|| Failure::Other("no lease".into()))?;
@@ -599,18 +786,33 @@ impl<R: Read, W: Write> Node<R, W> {
             entries: Entries::List(&list),
             grants: Grants::List(&account),
         };
-        match self.lease(epoch, at, operation)? {
+        match self.lease(holder.epoch(), at, operation)? {
             (Outcome::HandoverBegun { .. }, _) => {}
             (outcome, _) => return Err(Failure::Other(format!("handover: {outcome:?}"))),
         }
+        self.pause(Stop::Handover)?;
+        self.seal(destination, package, checkpoint)
+    }
 
+    /// Step 6: seals the journal, which ends with the lease transfer, and
+    /// the state the checkpoint at `checkpoint` names, for `destination`,
+    /// and writes the package to `package`. Returns the epoch the transfer
+    /// moved to.
+    fn seal(
+        &mut self,
+        destination: &Destination,
+        package: &Path,
+        checkpoint: u64,
+    ) -> Result<u64, Failure> {
+        let state = self.state.to_bytes();
+        let at = self.now()?;
         let journal = self.entries()?;
         let journal: Vec<&[u8]> = journal.iter().map(Vec::as_slice).collect();
         let artefacts = [(sha256(PDF), PDF)];
         let contents = Contents {
             genesis: genesis(self.config.authority),
             state: &state,
-            checkpoint: suspended.checkpoint,
+            checkpoint,
             journal: &journal,
             artefacts: &artefacts,
             extensions: &[],
@@ -619,7 +821,7 @@ impl<R: Read, W: Write> Node<R, W> {
         let sealed = pas_package::seal(&contents, &self.signer, destination, &mut OsRng)
             .map_err(fail("seal"))?;
         write_atomic(package, &sealed).map_err(fail("package file"))?;
-        Ok(suspended.head.epoch)
+        Ok(self.journal.position().epoch)
     }
 
     /// The source takes the lease back after a handover that no instance
@@ -662,58 +864,107 @@ fn open_store(path: &Path) -> Result<StoolapStore, Failure> {
     StoolapStore::open(path).map_err(fail("journal store"))
 }
 
-/// How a source run ended.
+/// How a command of `pas-node` ended without failing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ran {
+pub enum Finish {
     /// The package is written; the source is fenced.
     Migrated,
     /// The handover was aborted, and the source finished the plan itself.
     AbortedAndFinished,
+    /// The plan ran to its end.
+    Finished,
 }
 
-/// The source: deploys the agent in an empty directory, runs the plan to
-/// `at`, and migrates it to `destination` through the package file
-/// `package`. With `abort`, it then aborts the handover and finishes the
-/// plan itself.
+impl Finish {
+    /// The outcome line's words.
+    pub const fn outcome(self) -> &'static str {
+        match self {
+            Finish::Migrated => "done migrated",
+            Finish::AbortedAndFinished => "done aborted",
+            Finish::Finished => "done finished",
+        }
+    }
+}
+
+/// What the source is to do with the agent: migrate at a point to a
+/// destination, and perhaps abort the handover; or, with no point, run the
+/// plan to its end.
+#[derive(Debug, Clone, Copy)]
+pub struct Plan {
+    /// The migration point and the destination, if the agent migrates.
+    pub migrate: Option<(MigrateAt, Destination)>,
+    /// Whether to abort the handover once the package is written.
+    pub abort: bool,
+}
+
+/// The source: deploys the agent in an empty directory and runs the plan.
+/// With a migration point, it migrates the agent there through the package
+/// file `package`; with `abort`, it then aborts the handover and finishes
+/// the plan itself.
 pub fn run<R: Read, W: Write>(
     client: Client<R, W>,
     config: Config,
-    at: MigrateAt,
-    destination: &Destination,
+    plan: Plan,
     package: &Path,
-    abort: bool,
-) -> Result<Ran, Failure> {
+    stop: Option<Stop>,
+) -> Result<Finish, Failure> {
     fs::create_dir_all(&config.dir).map_err(fail("directory"))?;
     let store = open_store(&config.path("journal"))?;
     let journal = Journal::create(store, genesis(config.authority)).map_err(fail("journal"))?;
-    let mut node = Node {
-        client,
-        config,
-        journal,
-        state: scenario::deployment_state(),
-        signer: source(),
-        holder: None,
-        scratch: vec![0u8; MAX_ENTRY_LEN],
-        out: vec![0u8; MAX_ENTRY_LEN],
-    };
+    let state = scenario::deployment_state();
+    let mut node = Node::new(client, config, journal, state, source(), stop);
     node.deploy()?;
     node.activate()?;
-    match node.drive(Some(at))? {
-        Ended::MigrationPoint => {}
-        Ended::Finished => {
-            return Err(Failure::Other(
-                "the plan finished before the migration point".into(),
-            ));
+    node.go_on(plan, package)
+}
+
+impl<R: Read, W: Write> Node<R, W> {
+    /// Whether the source's plan stands at the migration point `at`.
+    fn at_point(&self, at: MigrateAt) -> bool {
+        match (at, next_action(&self.state)) {
+            (MigrateAt::BeforeApproval, Next::RequestApproval { .. })
+            | (MigrateAt::AwaitingApproval, Next::Wait { .. }) => true,
+            (MigrateAt::DuringSubmission, _) => self
+                .journal
+                .open_intents()
+                .as_slice()
+                .iter()
+                .any(|intent| intent.key == enterprise_procurement::SUBMIT_KEY),
+            _ => false,
         }
     }
-    node.check()?;
-    let epoch = node.migrate(destination, package)?;
-    if !abort {
-        return Ok(Ran::Migrated);
+
+    /// The source, holding the lease and not fenced, carries out `plan`.
+    fn go_on(&mut self, plan: Plan, package: &Path) -> Result<Finish, Failure> {
+        let Some((at, destination)) = plan.migrate else {
+            self.resume()?;
+            return Ok(Finish::Finished);
+        };
+        if !self.at_point(at) {
+            match self.drive(Some(at))? {
+                Ended::MigrationPoint => {}
+                Ended::Finished => {
+                    return Err(Failure::Other(
+                        "the plan finished before the migration point".into(),
+                    ));
+                }
+            }
+        }
+        self.check()?;
+        let epoch = self.migrate(&destination, package)?;
+        self.after_sealing(epoch, plan.abort)
     }
-    node.abort(epoch)?;
-    node.resume()?;
-    Ok(Ran::AbortedAndFinished)
+
+    /// After the package is written: done, or with `abort`, the handover
+    /// is aborted and the source finishes the plan.
+    fn after_sealing(&mut self, epoch: u64, abort: bool) -> Result<Finish, Failure> {
+        if !abort {
+            return Ok(Finish::Migrated);
+        }
+        self.abort(epoch)?;
+        self.resume()?;
+        Ok(Finish::AbortedAndFinished)
+    }
 }
 
 impl<R: Read, W: Write> Node<R, W> {
@@ -751,56 +1002,56 @@ impl<R: Read, W: Write> Node<R, W> {
         for intent in open {
             self.reconcile_one(intent.key, intent.decision)?;
         }
+        self.pause(Stop::Reconcile)?;
         match self.drive(None)? {
             Ended::Finished => {}
             Ended::MigrationPoint => unreachable!("no migration point without a stop"),
         }
         self.check()?;
+        self.snapshot()?;
         self.save_state()
     }
 }
 
-/// How a destination run ended without failing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Received {
-    /// The plan ran to its end.
-    Finished,
-    /// Asked to, the destination stopped once the acceptance record was
-    /// journaled, before reporting it to the authority: the authority's head
-    /// is still the package's, so the package can be presented again to the
-    /// rules of step 9 (N-RPL-01, N-RBK-02).
-    StoppedAfterAcceptance,
+/// The lease authority's record of the agent, read before a node exists.
+fn record_of<R: Read, W: Write>(
+    client: &mut Client<R, W>,
+    config: &Config,
+) -> Result<Record, Failure> {
+    let agent = genesis(config.authority).journal;
+    match client
+        .call(&Call::Inspect(agent))
+        .map_err(fail("testbed"))?
+    {
+        Reply::Record(Some(record)) => Ok(record),
+        reply => Err(Failure::Other(format!("lease record: {reply:?}"))),
+    }
 }
 
 /// The destination: steps 7 to 14 of PAS-0003 for the package file
-/// `package`, then the plan to its end. With `stop_after_acceptance`, it
-/// stops after step 11's entry, before the renewal that reports it.
+/// `package`, then the plan to its end.
 pub fn receive<R: Read, W: Write>(
     client: Client<R, W>,
     config: Config,
     keys: &Keys,
     package: &Path,
-    stop_after_acceptance: bool,
-) -> Result<Received, Failure> {
+    stop: Option<Stop>,
+) -> Result<Finish, Failure> {
     // Step 7: the bytes are kept before anything is done with them.
     fs::create_dir_all(&config.dir).map_err(fail("directory"))?;
     let bytes = fs::read(package).map_err(fail("package file"))?;
     let kept = config.path("package");
-    write_atomic(&kept, &bytes).map_err(fail("package copy"))?;
+    if package != kept.as_path() {
+        write_atomic(&kept, &bytes).map_err(fail("package copy"))?;
+    }
+    pause(stop, Stop::Store)?;
 
     let mut client = client;
-    let agent = genesis(config.authority).journal;
-    let record = match client
-        .call(&Call::Inspect(agent))
-        .map_err(fail("testbed"))?
-    {
-        Reply::Record(Some(record)) => record,
-        reply => return Err(Failure::Other(format!("lease record: {reply:?}"))),
-    };
+    let record = record_of(&mut client, &config)?;
 
     // Steps 8 and 9.
     let accepted_path = config.path("accepted");
-    let mut accepted = Accepted::load(&accepted_path).map_err(fail("accepted record"))?;
+    let accepted = Accepted::load(&accepted_path).map_err(fail("accepted record"))?;
     let expect = Expect {
         genesis: genesis(config.authority),
         me: keys.destination,
@@ -815,10 +1066,28 @@ pub fn receive<R: Read, W: Write>(
             packages: &accepted.packages,
         },
     )
-    .map_err(|error| Failure::Refused(format!("{error:?}")))?;
+    .map_err(Failure::Refused)?;
+    pause(stop, Stop::Verify)?;
 
-    // Step 10: an import that stopped half way leaves a store that is not
-    // empty; it is started again from the package kept in step 7.
+    // Step 10.
+    let journal = import(&config, &verified)?;
+    let mut node = Node::new(
+        client,
+        config,
+        journal,
+        verified.state,
+        keys.signer.clone(),
+        stop,
+    );
+    node.pause(Stop::Import)?;
+    node.activate()?;
+    node.pause(Stop::Activate)?;
+    node.accepted(verified.manifest.package_id, verified.manifest.head)
+}
+
+/// The import of step 10. An import that stopped half way leaves a store
+/// that is not empty; it is started again from the package kept in step 7.
+fn import(config: &Config, verified: &Verified) -> Result<Journal<StoolapStore>, Failure> {
     let path = config.path("journal");
     let mut buffer = vec![0u8; MAX_ENTRY_LEN];
     let head = verified.manifest.head;
@@ -829,8 +1098,8 @@ pub fn receive<R: Read, W: Write>(
         &head,
         &mut buffer,
     );
-    let journal = match imported {
-        Ok(journal) => journal,
+    match imported {
+        Ok(journal) => Ok(journal),
         Err(pas_journal::journal::Error::NotEmpty) => {
             fs::remove_dir_all(&path).map_err(fail("journal directory"))?;
             pas_migration::import(
@@ -840,44 +1109,199 @@ pub fn receive<R: Read, W: Write>(
                 &head,
                 &mut buffer,
             )
-            .map_err(fail("import"))?
+            .map_err(fail("import"))
         }
-        Err(error) => return Err(fail("import")(error)),
-    };
-    let package_id = verified.manifest.package_id;
-    let mut node = Node {
-        client,
-        config,
-        journal,
-        state: verified.state,
-        signer: keys.signer.clone(),
-        holder: None,
-        scratch: vec![0u8; MAX_ENTRY_LEN],
-        out: vec![0u8; MAX_ENTRY_LEN],
-    };
-    node.activate()?;
-    accepted
-        .record(&accepted_path, package_id, head.epoch)
-        .map_err(fail("accepted record"))?;
-
-    // Step 11: the acceptance record, reported with the next renewal.
-    let seq = node.say(&scenario::acceptance(&package_id))?;
-    scenario::on_entry(&mut node.state, seq);
-    if stop_after_acceptance {
-        return Ok(Received::StoppedAfterAcceptance);
+        Err(error) => Err(fail("import")(error)),
     }
-    node.renew()?;
+}
 
-    // Step 12: a grant that does not carry over waits for a person.
-    let now = node.now()?;
-    if let Some((id, _)) = pas_migration::rebind(&node.state.capabilities.grants, now)
-        .into_iter()
-        .find(|(_, disposition)| *disposition != Disposition::Carried)
-    {
-        return Err(Failure::NeedsHuman(format!("grant {} ended", id.0)));
+impl<R: Read, W: Write> Node<R, W> {
+    /// Steps 11 to 14 at a destination that holds the lease from the
+    /// package `package` with head `head`. Each step that is already done,
+    /// as a restart finds it, is not done again.
+    fn accepted(&mut self, package: [u8; 16], head: Position) -> Result<Finish, Failure> {
+        // Step 11: the package is recorded as accepted, the acceptance is
+        // journaled and reported with the next renewal.
+        let path = self.config.path("accepted");
+        let mut accepted = Accepted::load(&path).map_err(fail("accepted record"))?;
+        if !accepted.packages.contains(&package) {
+            accepted
+                .record(&path, package, head.epoch)
+                .map_err(fail("accepted record"))?;
+        }
+        if self.journal.position().seq == head.seq {
+            let seq = self.say(&scenario::acceptance(&package))?;
+            scenario::on_entry(&mut self.state, seq);
+        }
+        self.pause(Stop::Accept)?;
+        self.renew()?;
+
+        // Step 12: a grant that does not carry over waits for a person.
+        let now = self.now()?;
+        if let Some((id, _)) = pas_migration::rebind(&self.state.capabilities.grants, now)
+            .into_iter()
+            .find(|(_, disposition)| *disposition != Disposition::Carried)
+        {
+            return Err(Failure::NeedsHuman(format!("grant {} ended", id.0)));
+        }
+        self.pause(Stop::Rebind)?;
+
+        // Steps 13 and 14.
+        self.resume()?;
+        Ok(Finish::Finished)
     }
+}
 
-    // Steps 13 and 14.
-    node.resume()?;
-    Ok(Received::Finished)
+/// A node started again in its directory after it stopped or was killed.
+/// It reads the lease authority's record and goes on by the row of
+/// PAS-0003 §7 that the record matches:
+///
+/// - it holds the lease: it opens its journal and its snapshot and goes on;
+///   a destination with steps 11 to 14, a fenced source with step 5, any
+///   other source with `plan`;
+/// - its key is the writer of a pending epoch: it is a destination that has
+///   not activated, and starts again from the package it kept at step 7;
+/// - it handed the lease over and no instance took it up: it seals and
+///   delivers again, or with `abort` aborts;
+/// - otherwise the lease is another's, and it stops ([`Failure::Superseded`]).
+///
+/// `keys` are a destination's; without them the node is the source.
+pub fn restart<R: Read, W: Write>(
+    client: Client<R, W>,
+    config: Config,
+    keys: Option<&Keys>,
+    plan: Plan,
+    package: &Path,
+    stop: Option<Stop>,
+) -> Result<Finish, Failure> {
+    let mut client = client;
+    let record = record_of(&mut client, &config)?;
+    let signer = keys.map_or_else(source, |keys| keys.signer.clone());
+    let me = Signer::public_key(&signer);
+    let kept = config.path("package");
+    match record.state {
+        Lease::Active {
+            instance, expires, ..
+        } if record.writer == me && instance == config.instance => {
+            let (journal, state) = reopen(&config, keys, &record)?;
+            let mut node = Node::new(client, config, journal, state, signer, stop);
+            node.check()?;
+            // The term of the lease is not kept; what is left of it now is
+            // the window, which is never longer than the term.
+            let now = node.now()?;
+            let left = expires.0.saturating_sub(now.0);
+            node.holder = Some(Holder::activated(
+                record.journal(),
+                record.epoch,
+                instance,
+                left,
+                left / 10,
+                now,
+            ));
+            if let Some(keys) = keys {
+                let verified = open_kept(&kept, keys, &node.config)?;
+                return node.accepted(verified.manifest.package_id, verified.manifest.head);
+            }
+            if node.journal.position().writer == me {
+                return node.go_on(plan, package);
+            }
+            // Fenced: the journal ends with the lease transfer, and the
+            // authority has not seen it.
+            let (_, destination) = plan
+                .migrate
+                .ok_or_else(|| Failure::Other("a fenced source needs its destination".into()))?;
+            let checkpoint = node.journal.position().seq.saturating_sub(2);
+            let epoch = node.hand_over(&destination, package, checkpoint)?;
+            node.after_sealing(epoch, plan.abort)
+        }
+        Lease::Pending { .. } if record.writer == me => {
+            let keys =
+                keys.ok_or_else(|| Failure::Other("a pending writer without keys".into()))?;
+            receive(client, config, keys, &kept, stop)
+        }
+        Lease::Pending {
+            source: Some(source),
+            deadline,
+        } if source.writer == me && source.instance == config.instance && keys.is_none() => {
+            let (journal, state) = reopen(&config, None, &record)?;
+            let mut node = Node::new(client, config, journal, state, signer, stop);
+            node.check()?;
+            let now = node.now()?;
+            // The source holds nothing now; an abort gives it a lease of the
+            // same term as the handover's window, as far as it can tell.
+            node.holder = Some(Holder::activated(
+                record.journal(),
+                record.epoch.saturating_sub(1),
+                source.instance,
+                deadline.0.saturating_sub(now.0),
+                deadline.0.saturating_sub(now.0) / 10,
+                now,
+            ));
+            if plan.abort {
+                return node.after_sealing(record.epoch, true);
+            }
+            let (_, destination) = plan.migrate.ok_or_else(|| {
+                Failure::Other("a source in handover needs its destination".into())
+            })?;
+            let checkpoint = node.journal.position().seq.saturating_sub(2);
+            node.seal(&destination, package, checkpoint)?;
+            Ok(Finish::Migrated)
+        }
+        _ => Err(Failure::Superseded),
+    }
+}
+
+/// The package a destination kept at step 7, opened without a known head:
+/// it has been verified against one before.
+fn open_kept(kept: &Path, keys: &Keys, config: &Config) -> Result<Verified, Failure> {
+    let bytes = fs::read(kept).map_err(fail("kept package"))?;
+    pas_package::open(
+        &bytes,
+        &keys.secret,
+        &Expect {
+            genesis: genesis(config.authority),
+            me: keys.destination,
+            known: None,
+        },
+    )
+    .map_err(|error| Failure::Refused(pas_migration::accept::Error::Package(error)))
+}
+
+/// A holder's journal, verified up to the authority's head, and its
+/// snapshot, which must match the journal's length. A destination whose
+/// store does not hold the journal imports it again from the package it
+/// kept.
+fn reopen(
+    config: &Config,
+    keys: Option<&Keys>,
+    record: &Record,
+) -> Result<(Journal<StoolapStore>, State), Failure> {
+    let known = record.head.with_authority(config.authority);
+    let mut buffer = vec![0u8; MAX_ENTRY_LEN];
+    let opened = Journal::open(
+        open_store(&config.path("journal"))?,
+        genesis(config.authority),
+        Some(&known),
+        &mut buffer,
+    );
+    let journal = match (opened, keys) {
+        (Ok(journal), _) => journal,
+        (Err(_), Some(keys)) => {
+            let verified = open_kept(&config.path("package"), keys, config)?;
+            let journal = import(config, &verified)?;
+            return Ok((journal, verified.state));
+        }
+        (Err(error), None) => return Err(fail("journal")(error)),
+    };
+    let bytes = fs::read(config.path(SNAPSHOT)).map_err(fail("snapshot"))?;
+    let (seq, state) = bytes
+        .split_first_chunk::<8>()
+        .ok_or_else(|| Failure::Other("snapshot".into()))?;
+    if u64::from_be_bytes(*seq) != journal.position().seq {
+        return Err(Failure::Other(
+            "the snapshot does not match the journal".into(),
+        ));
+    }
+    let state = State::from_bytes(state).map_err(fail("snapshot"))?;
+    Ok((journal, state))
 }

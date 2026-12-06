@@ -4,22 +4,38 @@
 //! its own package only).
 //!
 //! ```text
-//! pas-node run --dir D --migrate-at POINT --package F --to-sign HEX32
-//!              --to-encrypt HEX32 --authority HEX32 --gateway HEX16
-//!              --instance HEX16 [--abort]
-//! pas-node receive --dir D --package F --seed HEX32 --authority HEX32
-//!                  --gateway HEX16 --instance HEX16 [--stop-after accept]
+//! pas-node run     --dir D --package F --authority HEX32 --gateway HEX16
+//!                  --instance HEX16 --migrate-at POINT
+//!                  [--to-sign HEX32 --to-encrypt HEX32] [--abort]
+//!                  [--stop-after STOP]
+//! pas-node receive --dir D --package F --authority HEX32 --gateway HEX16
+//!                  --instance HEX16 --seed HEX32 [--stop-after STOP]
+//! pas-node restart --dir D --package F --authority HEX32 --gateway HEX16
+//!                  --instance HEX16 [--seed HEX32]
+//!                  [--migrate-at POINT --to-sign HEX32 --to-encrypt HEX32]
+//!                  [--abort] [--stop-after STOP]
 //! ```
 //!
-//! POINT is `before-approval`, `awaiting-approval` or `during-submission`.
+//! POINT is `before-approval`, `awaiting-approval`, `during-submission`, or
+//! `none` to run the plan to its end without migrating; a point needs
+//! `--to-sign` and `--to-encrypt`. STOP is a point of [`Stop`]: `quiescence`,
+//! `fence` and `handover` at the source; `store`, `verify`, `import`,
+//! `activate`, `accept`, `rebind` and `reconcile` at the destination.
+//! `restart` goes on in the directory of a node that stopped or was killed;
+//! with `--seed` it is a destination, without it the source.
+//!
 //! The node talks to the testbed over its standard input and output, one
 //! length-prefixed frame at a time, and writes what it does to standard
-//! error.
+//! error. Its last line there is `outcome: KIND [REASON]`, in words a test
+//! can compare: `done migrated`, `done finished`, `done aborted`,
+//! `stopped STOP`, `refused RULE` (for example `refused replayed` or
+//! `refused head-mismatch`), `needs-human`, `authority REFUSAL`,
+//! `superseded` or `failed`.
 //!
 //! Exit status: 0 done; 1 failed; 2 the package was refused; 3 a person
-//! must decide; 4 the lease authority refused a request; 5 stopped, as asked
-//! with `--stop-after accept`, once the acceptance record was journaled and
-//! before it was reported to the authority; 64 bad arguments.
+//! must decide; 4 the lease authority refused a request, or the lease is
+//! another instance's; 5 stopped, as asked with `--stop-after`; 64 bad
+//! arguments.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -27,17 +43,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::keys::Keys;
-use crate::node::{self, Config, Failure, MigrateAt, Ran, Received};
+use crate::node::{self, Config, Finish, MigrateAt, Plan, Stop};
 use pas_conformance_testbed::wire::Client;
 use pas_package::Destination;
 
-const USAGE: &str = "usage: pas-node run --dir D --migrate-at POINT --package F --to-sign HEX32 \
---to-encrypt HEX32 --authority HEX32 --gateway HEX16 --instance HEX16 [--abort]\n       \
-pas-node receive --dir D --package F --seed HEX32 --authority HEX32 --gateway HEX16 --instance HEX16 \
-[--stop-after accept]";
-
-/// The exit status of a destination that stopped as `--stop-after` asked.
-const STOPPED: u8 = 5;
+const USAGE: &str = "usage: pas-node run --dir D --package F --authority HEX32 --gateway HEX16 \
+--instance HEX16 --migrate-at POINT [--to-sign HEX32 --to-encrypt HEX32] [--abort] [--stop-after STOP]\n       \
+pas-node receive --dir D --package F --authority HEX32 --gateway HEX16 --instance HEX16 \
+--seed HEX32 [--stop-after STOP]\n       \
+pas-node restart --dir D --package F --authority HEX32 --gateway HEX16 --instance HEX16 \
+[--seed HEX32] [--migrate-at POINT --to-sign HEX32 --to-encrypt HEX32] [--abort] [--stop-after STOP]";
 
 fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     if text.len() != 2 * N || !text.is_ascii() {
@@ -86,6 +101,49 @@ impl Arguments {
             instance: self.hex("instance")?,
         })
     }
+
+    fn package(&self) -> Result<PathBuf, String> {
+        Ok(PathBuf::from(self.text("package")?))
+    }
+
+    fn stop(&self) -> Result<Option<Stop>, String> {
+        self.0
+            .get("stop-after")
+            .map(|name| Stop::from_name(name).ok_or_else(|| format!("no stop point {name}")))
+            .transpose()
+    }
+
+    fn keys(&self) -> Result<Option<Keys>, String> {
+        if !self.0.contains_key("seed") {
+            return Ok(None);
+        }
+        Ok(Some(Keys::from_seed(&self.hex("seed")?)))
+    }
+
+    /// The plan of `--migrate-at`, which `run` requires and `restart` may
+    /// leave out.
+    fn plan(&self, required: bool) -> Result<Plan, String> {
+        let abort = self.0.contains_key("abort");
+        let at = match self.0.get("migrate-at") {
+            None if required => return Err("--migrate-at is missing".into()),
+            None => None,
+            Some(name) if name == "none" => None,
+            Some(name) => Some(
+                MigrateAt::from_name(name).ok_or_else(|| format!("no migration point {name}"))?,
+            ),
+        };
+        let migrate = match at {
+            None => None,
+            Some(at) => Some((
+                at,
+                Destination {
+                    signing: self.hex("to-sign")?,
+                    encryption: self.hex("to-encrypt")?,
+                },
+            )),
+        };
+        Ok(Plan { migrate, abort })
+    }
 }
 
 /// Runs the command named by the process's arguments, talking to the
@@ -102,80 +160,58 @@ pub fn main() -> ExitCode {
     };
     let client = Client::new(io::stdin().lock(), io::stdout().lock());
     let outcome = match command.as_str() {
-        "run" => start_run(&parsed, client),
-        "receive" => start_receive(&parsed, client),
-        _ => Err(Usage(format!("unknown command {command}"))),
+        "run" => start(&parsed, |config, stop| {
+            let plan = parsed.plan(true)?;
+            let package = parsed.package()?;
+            Ok(node::run(client, config, plan, &package, stop))
+        }),
+        "receive" => start(&parsed, |config, stop| {
+            let keys = parsed
+                .keys()?
+                .ok_or_else(|| "--seed is missing".to_string())?;
+            let package = parsed.package()?;
+            Ok(node::receive(client, config, &keys, &package, stop))
+        }),
+        "restart" => start(&parsed, |config, stop| {
+            let keys = parsed.keys()?;
+            let plan = parsed.plan(false)?;
+            let package = parsed.package()?;
+            Ok(node::restart(
+                client,
+                config,
+                keys.as_ref(),
+                plan,
+                &package,
+                stop,
+            ))
+        }),
+        _ => Err(format!("unknown command {command}")),
     };
     match outcome {
-        Ok(Done::Line(line)) => {
-            eprintln!("pas-node {command}: {line}");
+        Ok(Ok(finish)) => {
+            eprintln!("pas-node {command}: {finish:?}");
+            eprintln!("outcome: {}", finish.outcome());
             ExitCode::SUCCESS
         }
-        Ok(Done::Stopped(line)) => {
-            eprintln!("pas-node {command}: {line}");
-            ExitCode::from(STOPPED)
-        }
-        Ok(Done::Failed(failure)) => {
+        Ok(Err(failure)) => {
             eprintln!("pas-node {command}: {failure}");
+            eprintln!("outcome: {}", failure.outcome());
             ExitCode::from(failure.code())
         }
-        Err(Usage(why)) => {
+        Err(why) => {
             eprintln!("pas-node: {why}\n{USAGE}");
             ExitCode::from(64)
         }
     }
 }
 
-/// A wrong command line.
-struct Usage(String);
-
-/// What a command came to: a line for standard error, a stop that was asked
-/// for, or a failure.
-enum Done {
-    Line(String),
-    Stopped(String),
-    Failed(Failure),
-}
-
-fn start_run(
+/// Reads the configuration and the stop point, then runs `command`; a
+/// wrong command line is an `Err` of the outer result.
+fn start(
     arguments: &Arguments,
-    client: Client<io::StdinLock<'static>, io::StdoutLock<'static>>,
-) -> Result<Done, Usage> {
-    let config = arguments.config().map_err(Usage)?;
-    let at = arguments.text("migrate-at").map_err(Usage)?;
-    let at = MigrateAt::from_name(at).ok_or_else(|| Usage(format!("no migration point {at}")))?;
-    let destination = Destination {
-        signing: arguments.hex("to-sign").map_err(Usage)?,
-        encryption: arguments.hex("to-encrypt").map_err(Usage)?,
-    };
-    let package = PathBuf::from(arguments.text("package").map_err(Usage)?);
-    let abort = arguments.0.contains_key("abort");
-    Ok(
-        match node::run(client, config, at, &destination, &package, abort) {
-            Ok(Ran::Migrated) => Done::Line("migrated".into()),
-            Ok(Ran::AbortedAndFinished) => Done::Line("aborted, finished at the source".into()),
-            Err(failure) => Done::Failed(failure),
-        },
-    )
-}
-
-fn start_receive(
-    arguments: &Arguments,
-    client: Client<io::StdinLock<'static>, io::StdoutLock<'static>>,
-) -> Result<Done, Usage> {
-    let config = arguments.config().map_err(Usage)?;
-    let keys = Keys::from_seed(&arguments.hex("seed").map_err(Usage)?);
-    let package = PathBuf::from(arguments.text("package").map_err(Usage)?);
-    let stop = match arguments.0.get("stop-after").map(String::as_str) {
-        None => false,
-        Some("accept") => true,
-        Some(other) => return Err(Usage(format!("no stop point {other}"))),
-    };
-    Ok(match node::receive(client, config, &keys, &package, stop) {
-        Ok(Received::Finished) => Done::Line("finished".into()),
-        Ok(Received::StoppedAfterAcceptance) => {
-            Done::Stopped("stopped after the acceptance record".into())
-        }
-        Err(failure) => Done::Failed(failure),
-    })
+    command: impl FnOnce(Config, Option<Stop>) -> Result<Result<Finish, node::Failure>, String>,
+) -> Result<Result<Finish, node::Failure>, String> {
+    let config = arguments.config()?;
+    let stop = arguments.stop()?;
+    command(config, stop)
 }
