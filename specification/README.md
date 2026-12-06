@@ -7,6 +7,7 @@ PAS specification drafts and recorded decisions.
 | `scope.md` | Scope statement and glossary | Draft |
 | `decisions.md` | Recorded design decisions | K2 (encoding of the signed core) |
 | `journal.md` | Journal: encoding, signature envelope, entries, chain, storage | Draft |
+| `ownership.md` | Ownership: lease record, handover, abort, takeover, fencing, fork | Draft, version 0 |
 | `vectors/journal/` | Test vectors for `journal.md` | Draft |
 | `PAS-0001.md` | State model | Draft, schema version 1 |
 | `pas-0001.cddl` | CDDL of the state model | Draft, schema version 1 |

@@ -1,0 +1,366 @@
+# Ownership: lease, epoch, fencing and fork
+
+Status: draft, version 0. This document grows with the reference
+implementation in `core/lease` and is not stable.
+
+An agent has at most one owner at a time: one runtime instance that may
+append to its journal and act for it. This document specifies how ownership
+is held, handed over, taken back and taken over, how parties outside the
+runtime refuse a former owner, and how a new agent is forked from an
+existing one. It builds on the journal ([`journal.md`](journal.md)), whose
+lease transfer entry records every change of writer, and on the state model
+([PAS-0001](PAS-0001.md)).
+
+Two live copies of one agent acting under the same identity is not a valid
+state. The rules below do not make it impossible for a copy to exist; they
+make it impossible for a copy without the lease to append a journal entry
+that any verifier accepts, or to obtain a credential from a party that
+checks the epoch.
+
+The key words MUST, MUST NOT, SHOULD and MAY are to be interpreted as
+described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119.html).
+
+## 1. Parties
+
+- **Holder.** The runtime instance that owns the agent. It holds the private
+  key of the journal's current writer and an instance identifier, 16 random
+  bytes it chose when it started. Several processes may hold the same
+  writer key (for example several workers of one destination); only one of
+  them is the holder.
+- **Authority.** The lease authority of the agent. It keeps the lease
+  record (section 2), decides every change of ownership by comparing and
+  swapping that record, and signs certificates (section 5). In this version
+  the authority is one process; a distributed authority is out of scope
+  (section 10).
+- **Gateway.** A party that issues credentials or performs effects for the
+  agent and checks the fencing token (section 7) before it does.
+- **Principal.** The party the agent acts for. Its public key is registered
+  with the authority and authorises a forced takeover (section 6.3).
+
+## 2. The lease record
+
+The authority keeps one record per agent:
+
+| Field | Content |
+| --- | --- |
+| `journal` | The agent identifier. |
+| `epoch` | The epoch of the journal's current position. |
+| `writer` | The public key of the writer of that epoch. |
+| `head` | `seq` and hash of the last journal entry the authority knows of, or none for an empty journal. |
+| `principal` | The public key of the principal. |
+| `state` | `Pending { deadline, source }` or `Active { instance, expires }`. |
+
+An agent is registered by the operator of the authority with its genesis
+position (identifier, first writer, first epoch) and its principal, in state
+`Pending` with no head; or by a fork (section 8).
+
+`epoch`, `writer` and `head` describe the position the journal has reached as
+far as the authority knows: its **known position** (`journal.md`, section
+5.3). A verifier that asks the authority uses it to detect a journal that
+was truncated or that continued on another branch.
+
+`Pending` means the writer of the epoch has been named but no instance has
+taken the lease: after registration, after a handover and after a
+takeover. After a handover, `source` is the writer and the instance that
+held the lease before it, which alone may abort (section 4.3); otherwise it
+is none. `Active` means
+the instance `instance` holds the lease until the authority's clock reaches
+`expires`.
+
+## 3. Requests
+
+Every request to the authority is a signed object (`journal.md`, section 3)
+under the context label `pas.lease.request.v0`. Its payload names the
+operation, the agent, the epoch the requester believes is current, and the
+requester's clock:
+
+```cddl
+request = {
+  0 => 0,                  ; format version
+  1 => agent-id,           ; journal
+  2 => uint,               ; epoch the request expects
+  3 => uint,               ; at: requester's clock, ms since 1970
+  4 => operation
+}
+
+operation = [0, instance, entry: bstr]          ; renew
+          / [1, instance, entry: bstr, grants]   ; begin handover
+          / [2, instance]                        ; activate
+          / [3, instance]                        ; abort
+          / [4, instance, writer: key, deadline] ; take over
+          / [5, instance, fork]                  ; fork (section 8)
+
+instance = bstr .size 16
+key      = bstr .size 32
+deadline = uint
+grants   = [* [grant-id: uint, disposition: 0 / 1 / 2 / 3]]
+           ; carried, narrowed, ended, new (section 4.2)
+```
+
+A request is accepted only if all of the following hold, and otherwise it
+is refused and changes nothing:
+
+1. It verifies under `pas.lease.request.v0` against the key the operation
+   requires (the sections below name it).
+2. Its `journal` names a registered agent and its `epoch` is equal to the
+   record's `epoch`.
+3. Its `at` is greater than the `at` of every request the authority has
+   accepted for the agent before. A request cannot be replayed, and an old
+   renewal cannot extend the lease of a holder that has gone.
+4. The record is in the state the operation requires, compared with the
+   expected `epoch`, `head` and `state` in one atomic step. A refused
+   request does not advance the head, does not consume a handover, and
+   cannot be made to succeed by repeating it; a retry is a new request with
+   fresh values.
+
+A party that only reads (inspects the record, verifies a journal or a
+package) sends no request, takes no lease and changes no epoch.
+
+## 4. Holding and handing over
+
+### 4.1 Activation and renewal
+
+**Activate** (`[2, instance]`), signed by the record's `writer`, in state
+`Pending` before its deadline: the record becomes `Active { instance,
+expires: now + T }`. Of several instances that request activation for the
+same epoch, exactly one succeeds; the others are refused because the state
+is no longer `Pending`.
+
+A runtime MUST be activated before it makes any model call, tool call or
+credential request for the agent, and before it appends to the journal. It
+MUST stop on refusal.
+
+**Renew** (`[0, instance, entry]`), signed by the `writer`, in state
+`Active` with the same `instance`: `entry` is the last journal entry the
+holder has appended, signed by the `writer` in the record's `epoch`. If its
+`seq` is greater than that of `head`, or equal with the same hash, `head`
+becomes that entry and `expires` becomes `now + T`. Otherwise the renewal is
+refused.
+
+The authority learns of the journal only through renewals and handovers.
+Entries appended after the last accepted renewal are known only to the
+holder (section 6.4).
+
+**Renew before a risky effect.** Before it calls a tool whose effect class
+is compensable or at most once, the holder MUST renew with the intent of
+that call as `entry`, and MUST NOT make the call unless the renewal is
+accepted. The authority's head therefore always includes every intent of a
+risky effect that was attempted.
+
+### 4.2 Handover
+
+A voluntary handover moves the lease to a destination whose writer key is
+`K'`, in the sequence of the migration protocol: the source fences itself,
+the destination verifies the package, then activates.
+
+1. **Fence.** The holder appends a lease transfer entry naming `K'` and the
+   epoch `E + 1`, where `E` is the current epoch. From this entry on, the
+   journal accepts nothing signed by the source (`journal.md`, section 5.2).
+2. **Begin handover** (`[1, instance, entry, grants]`), signed by the
+   `writer`, in state `Active` with the same `instance`: `entry` is that
+   lease transfer. The record becomes `epoch: E + 1`, `writer: K'`, `head`:
+   the transfer, `state: Pending { deadline, source }` with the source's
+   writer key and instance. `grants` accounts for every
+   grant of the state: whether it is carried unchanged, narrowed, ended at
+   the handover, or newly established at the destination. Moving the state
+   does not by itself move authority; the account makes what moves
+   checkable.
+3. **Activate.** The destination, after it has verified the package against
+   the authority's known position, activates as in section 4.1.
+
+Between fence and activation no instance holds the lease. This interval is
+deliberate: nothing acts for the agent while ownership is undecided.
+
+### 4.3 Abort
+
+**Abort** (`[3, instance]`), signed by the `source` writer with the
+`source` instance, in state `Pending` with a `source`: the handover is
+cancelled. The record becomes `epoch: E + 2`, `writer`: the source, `state:
+Active { instance, expires: now + T }`, and the authority issues a
+certificate (section 5) for epoch `E + 2` and the source as writer. The
+source appends a certified lease transfer with it and continues. Epoch
+`E + 1` is never used.
+
+A destination that activates after an abort is refused: the record's epoch
+is no longer the one it expects. The source MUST NOT resume after it has
+fenced itself unless its abort was accepted; a destination that verified
+the package and then failed does not give the lease back by failing.
+
+## 5. Certificates
+
+A certificate is a signed object under the context label
+`pas.lease.certificate.v0`, signed by the authority:
+
+```cddl
+certificate = {
+  0 => 0,                  ; format version
+  1 => agent-id,           ; journal
+  2 => uint,               ; seq of the lease transfer it authorises
+  3 => digest,             ; prev: hash of the entry that transfer follows
+  4 => uint,               ; epoch: the new epoch
+  5 => key,                ; writer: the new writer
+  6 => 0 / 1               ; reason: abort, takeover
+}
+```
+
+The authority issues a certificate only for its own `head`: `seq` is the
+`seq` of `head` plus one and `prev` is the hash of `head`. A certificate
+cannot attach to an earlier entry, so a takeover cannot cut off entries
+that the authority knows of.
+
+A certificate is carried in field 2 of a lease transfer entry, which is then
+signed by the new writer, not by the current one (`journal.md`, section
+5.2). Abort and takeover are both recorded in the journal this way; there
+is no other way for a writer that did not sign the preceding entry to
+continue a journal.
+
+## 6. Takeover and failure
+
+### 6.1 Fail closed
+
+A holder keeps the time `r` at which it sent its last accepted renewal, by
+its own clock. It MUST NOT start an external effect of a class other than
+pure read, or request a credential, at or after `r + T − M`, where `M` is
+the safety margin, until a later renewal is accepted. A holder that cannot
+reach the authority therefore stops acting before its lease expires.
+
+`M` MUST cover the largest difference in clock rate between the holder and
+the authority over `T` and the time a renewal takes to arrive.
+
+### 6.2 Expiry
+
+The authority MUST NOT issue a takeover certificate for a record in state
+`Active` before its clock reaches `expires`, nor for a record in state
+`Pending` before its `deadline`.
+
+### 6.3 Forced takeover
+
+**Take over** (`[4, instance, writer, deadline]`), signed by the
+`principal`, in state `Active` after `expires`, or in state `Pending` after
+`deadline`: the record becomes `epoch: epoch + 1`, `writer`: the named
+writer, `state: Pending { deadline, source: none }`, and the authority
+issues a takeover
+certificate for that epoch and writer. The new writer appends the certified
+lease transfer after `head`, and activates as in section 4.1.
+
+The new holder needs the journal up to the authority's `head`. A copy that
+lacks entries up to `head` cannot append the certified transfer, because
+the certificate binds the hash of `head`.
+
+A former holder that comes back after a takeover is refused by the
+authority (its epoch is stale) and by every gateway (section 7). Entries it
+appended after `head` are on a branch that no verifier with the known
+position accepts (`journal.md`, section 5.3). It MUST stop.
+
+### 6.4 What a takeover can lose
+
+Entries the former holder appended after its last accepted renewal are not
+part of the journal after a takeover. By section 4.1 none of them is the
+intent of a compensable or at-most-once effect, and by section 6.1 the
+holder started no such effect after `r + T − M`.
+
+For example, with `T` = 30 s, renewals every 10 s and `M` = 5 s, a holder
+whose renewals stop arriving at time `r` keeps acting until `r + 25 s` by
+its clock. The authority allows a takeover from `r + 30 s` by its clock.
+What a takeover can lose is what the holder appended in those 25 s:
+messages, memory facts, and intents and results of pure-read and idempotent
+effects. An idempotent effect it repeats under the same idempotency key has
+no further effect. A risky effect whose result was lost leaves its intent
+open in the journal, and the new holder reconciles it before acting.
+
+## 7. Fencing
+
+The **fencing token** is the epoch, presented with every credential request
+and every effect request to a gateway, together with the instance and a
+signature of the writer:
+
+```cddl
+credential-request = {
+  0 => 0,                  ; format version
+  1 => agent-id,           ; journal
+  2 => uint,               ; epoch: the fencing token
+  3 => instance,
+  4 => idempotency-key,    ; the effect the credential is for
+  5 => bstr .size 16       ; nonce, random
+}
+```
+
+It is a signed object under the context label `pas.lease.credential.v0`,
+signed by the writer of the epoch. A gateway MUST refuse the request
+unless all of the following hold:
+
+1. The epoch is not lower than the highest epoch the gateway has seen for
+   the agent.
+2. The authority's record for the agent is `Active` and not expired, with
+   this epoch, this instance, and this writer.
+3. The nonce has not been used before in this epoch.
+
+Holding the state, the journal or a copy of the holder's storage confers no
+authority: without an activation by the authority, a copy is refused by
+rule 2.
+
+## 8. Fork
+
+A fork creates a new agent from a copy of an existing one. It has a new
+agent identifier, a journal of its own that starts at its own genesis, and
+authority that is narrowed or divided from its parent's. A fork never
+continues the parent's journal and never acts under the parent's identity.
+
+**Fork** (`[5, instance, fork]`), signed by the parent's writer, in state
+`Active` with the same instance:
+
+```cddl
+fork = {
+  0 => agent-id,           ; the new agent
+  1 => key,                ; its first writer
+  2 => key,                ; its principal
+  3 => [* grant]           ; its grants, as in PAS-0001
+}
+```
+
+The authority refuses it if the new identifier is registered already, and
+otherwise registers the new agent in state `Pending` at epoch 0. Its fork
+origin (PAS-0001, section 4.1) is the parent's identifier and the parent's
+`head`.
+
+Every grant of the fork MUST be attenuated from a grant of the parent,
+named by its `parent` field:
+
+- the capability is the same, and the tools are a subset of the parent
+  grant's tools;
+- it expires no later than the parent grant;
+- if the parent grant has a limit, the fork's grant has a limit in the
+  same unit, and the sum of the limits given to all forks from that parent
+  grant does not exceed it. The authority keeps that sum per parent grant.
+
+## 9. Trust anchors
+
+The verifier of a journal takes the genesis position and the authority's
+public key from its own configuration, not from a package or a journal: an
+attacker who can choose the authority key can certify any writer. A
+package carries copies of them only to be compared (PAS-0002, section 1).
+
+A destination compares the head in a package's manifest with the
+authority's known position before it accepts the package. The manifest is
+signed by the source; only the authority's head shows that the source did
+not package an earlier point of the journal.
+
+## 10. Open points
+
+- The authority is one process. A distributed authority, and what a holder
+  may do during a partition of the authority itself, are for a later phase.
+- Changing the authority's key is not specified. It could be done with a
+  certified entry signed by the old and the new key.
+- The test of N-CON-01 in the reference implementation runs the authority
+  behind a lock in one process. It shows that the compare-and-swap rule
+  admits one holder; it does not show anything about concurrency across
+  hosts.
+- A journal that cannot be appended to, for example because a faulty
+  writer filled the table of open intents, can be continued only by a
+  takeover whose new holder first records results for the open intents.
+  That such a holder can always do so is not shown.
+- A result of an attempt that a retry replaced cannot be recorded
+  (`journal.md`, section 5.4). Where such a late result is kept, which
+  matters for compensable effects, is left to the migration protocol.
+- `T`, `M` and the renewal interval are deployment choices; this document
+  gives no defaults beyond the example of section 6.4.

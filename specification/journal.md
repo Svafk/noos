@@ -4,7 +4,7 @@ Status: draft. This document grows with the reference implementation in
 `core/journal` and is not stable. It covers the encoding of signed objects,
 the signature envelope, the journal entries, the hash chain and what is
 required of storage. The rules of ownership that build on the lease transfer
-entry are not part of it yet.
+entry are in [`ownership.md`](ownership.md).
 
 The key words MUST, MUST NOT, SHOULD and MAY are to be interpreted as
 described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119.html).
@@ -157,6 +157,7 @@ signature made for one class of object does not verify as another.
 | Label (ASCII bytes) | Object |
 | --- | --- |
 | `pas.journal.entry.v0` | A journal entry |
+| `pas.lease.certificate.v0` | A certificate of the lease authority ([`ownership.md`](ownership.md), section 5) |
 
 Further labels are defined together with the objects that use them.
 
@@ -230,7 +231,7 @@ digest   = bstr .size 32
 | 2 | Action result | `{0 => idempotency-key, 1 => uint, 2 => digest, 3 => content}` |
 | 3 | Memory fact | `content` |
 | 4 | Grant | `content` |
-| 5 | Lease transfer | `{0 => bstr .size 32, 1 => uint}` |
+| 5 | Lease transfer | `{0 => bstr .size 32, 1 => uint, ? 2 => bstr}` |
 | 6 | Checkpoint | `{0 => digest}` |
 | 7 | Schema declaration | `{0 => uint}` |
 
@@ -261,10 +262,17 @@ What the journal itself acts on is in the frame, not in the content:
   the `seq` of the result, and field 2 is the hash (section 3.4) of the
   signed bytes of that intent. Section 5.4 states how a result is matched to
   its intent.
-- **Lease transfer.** Field 0 is the public key of the next writer and
-  field 1 is the epoch the next writer writes in, which MUST be greater than
-  the `epoch` of the entry. The rules of ownership that build on this entry
-  are specified with the lease.
+- **Lease transfer.** Field 0 is the public key of the next writer, which
+  MUST decode to a point on the curve that is not of small order, and field
+  1 is the epoch the next writer writes in. Field 2, if present, is a
+  certificate of the lease authority: the signed bytes of a certificate
+  ([`ownership.md`](ownership.md), section 5). Without a certificate the
+  transfer is a **handover**, signed by the current writer, and field 1 MUST
+  be greater than the `epoch` of the entry. With one it is a **certified
+  transfer**, by which the lease authority lets the next writer continue the
+  journal after an abort or a takeover; section 5.2 states how it is
+  accepted. The rules of ownership that build on this entry are in
+  [`ownership.md`](ownership.md).
 - **Checkpoint.** Field 0 is the hash of an encoded state. PAS-0001
   section 8 specifies which state: a checkpoint at entry `c` names the state
   captured at entry `c` − 1.
@@ -283,11 +291,13 @@ consists of:
   entries so far;
 - `prev`: the hash of the last entry, or 32 zero bytes if there is none;
 - `epoch`: the current epoch;
-- `writer`: the public key of the writer of the current epoch.
+- `writer`: the public key of the writer of the current epoch;
+- `authority`: the public key of the lease authority, or none.
 
 The genesis position of a journal has `seq` 0 and a `prev` of 32 zero bytes.
-Its `journal`, `writer` and `epoch` are the trust anchor of the journal: a
-verifier learns them from outside the journal.
+Its `journal`, `writer`, `epoch` and `authority` are the trust anchor of the
+journal: a verifier learns them from outside the journal. A verifier without
+an authority key accepts no certified transfer.
 
 ### 5.2 Accepting an entry
 
@@ -303,6 +313,27 @@ hold. A verifier MUST check all of them and reject the entry otherwise.
 5. The `prev` of the entry is equal to the `prev` of the position.
 6. The `epoch` of the entry is equal to the `epoch` of the position.
 
+A certified transfer is accepted by other rules, because it is signed by
+the next writer and written in the next epoch. A signed entry whose key is
+not the `writer` of the position is a certified transfer that continues the
+journal if all of the following hold, and is rejected otherwise:
+
+1. The signed bytes are at most 65536 bytes long.
+2. The position has an `authority`, and the payload of the entry is an
+   entry (section 4) of kind lease transfer with a certificate.
+3. The certificate verifies as a signed object under
+   `pas.lease.certificate.v0` against the `authority` of the position
+   (section 3.3).
+4. In the certificate, `journal`, `seq` and `prev` are equal to those of the
+   position, and `epoch` is greater than the `epoch` of the position.
+5. The entry verifies as a signed object under `pas.journal.entry.v0`
+   against the `writer` of the certificate. Its body names the same writer
+   and epoch as the certificate, and its `journal`, `seq`, `prev` and
+   `epoch` are those of the certificate.
+
+The payload of an entry is not acted on, except to find its certificate,
+before the entry has been verified.
+
 The position after the entry has `seq` increased by one and `prev` equal to
 the hash of the signed bytes of the entry. If the entry is a lease transfer,
 `writer` and `epoch` become the values in its body; otherwise they are
@@ -310,7 +341,7 @@ unchanged.
 
 It follows that a journal has one writer at a time: after a lease transfer,
 no entry signed by the previous writer continues the journal, whatever epoch
-it claims.
+it claims, unless the lease authority certifies it as the next writer.
 
 ### 5.3 Verifying a journal
 
@@ -374,8 +405,10 @@ by returning other bytes on a later read.
 
 ### 5.5 Writing
 
-- Only the holder of the private key of the current `writer` appends. An
-  implementation MUST refuse to append with any other key.
+- Only the holder of the private key of the current `writer` appends, except
+  that the writer named by a certificate appends the certified transfer. An
+  implementation MUST refuse to append with any other key. When to append,
+  and when to stop, is decided by the lease ([`ownership.md`](ownership.md)).
 - An entry is appended only if it would be accepted at the current position
   and, for an action intent or an action result, only if it satisfies
   section 5.4.
@@ -414,7 +447,11 @@ and an implementation MUST NOT accept it in place of the signed bytes.
   the reference implementation the table takes about 7 KB. Verifying the
   worst journal the bound allows took about 23 µs per entry, linear in the
   length of the journal (release build, one run on one machine, Apple M4;
-  the measurement is `core/journal/tests/scale.rs`). Before the bound, a
+  the measurement is `core/journal/tests/scale.rs`).
+- A certified transfer that does not follow a handover cuts off whatever
+  the previous writer appended after the entry it follows. That this can
+  only lose what [`ownership.md`](ownership.md) section 6.4 allows depends
+  on the authority, not on the journal. Before the bound, a
   journal of 4000 entries with 2000 intents open at once took 2.1 s to
   verify, growing with the square of its length.
 - The test vectors cover single entries. Journals that are invalid as a
