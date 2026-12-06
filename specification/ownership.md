@@ -304,7 +304,13 @@ unless all of the following hold:
    the agent.
 2. The authority's record for the agent is `Active` and not expired, with
    this epoch, this instance, and this writer.
-3. The nonce has not been used before in this epoch.
+3. The nonce has not been used before in this epoch. A gateway that can no
+   longer remember the nonces of the epoch refuses the request rather than
+   risk admitting a replay.
+
+The gateway reads the authority's record when it checks a request. Rule 1
+holds across restarts of the authority's view only if the gateway keeps the
+highest epoch it has seen.
 
 Holding the state, the journal or a copy of the holder's storage confers no
 authority: without an activation by the authority, a copy is refused by
