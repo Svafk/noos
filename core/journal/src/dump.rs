@@ -89,6 +89,16 @@ pub fn write_entry<W: Write>(out: &mut W, sealed: &Sealed<'_>) -> io::Result<()>
             hex(out, &to)?;
             write!(out, ",\"epoch\":{epoch}")?;
         }
+        Body::CertifiedTransfer {
+            to,
+            epoch,
+            certificate,
+        } => {
+            out.write_all(b"\"to\":")?;
+            hex(out, &to)?;
+            write!(out, ",\"epoch\":{epoch},\"certificate\":")?;
+            hex(out, certificate)?;
+        }
         Body::Checkpoint { state } => {
             out.write_all(b"\"state\":")?;
             hex(out, &state.0)?;

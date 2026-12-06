@@ -36,6 +36,15 @@ pub const DIGEST_LEN: usize = 32;
 /// The context label for journal entries.
 pub const CONTEXT_JOURNAL_ENTRY: &[u8] = b"pas.journal.entry.v0";
 
+/// The context label for certificates of the lease authority.
+pub const CONTEXT_LEASE_CERTIFICATE: &[u8] = b"pas.lease.certificate.v0";
+
+/// Whether `key` is an Ed25519 public key that a signature can be verified
+/// against: a point on the curve that is not of small order.
+pub fn valid_key(key: &[u8; KEY_LEN]) -> bool {
+    VerifyingKey::from_bytes(key).is_ok_and(|key| !key.is_weak())
+}
+
 /// The serialised protected header up to the key: `{1: -8, 4: h'` (32 bytes).
 const PROTECTED_PREFIX: [u8; 6] = [0xa2, 0x01, 0x27, 0x04, 0x58, 0x20];
 const PROTECTED_LEN: usize = PROTECTED_PREFIX.len() + KEY_LEN;
@@ -278,6 +287,13 @@ impl<'a> Unverified<'a> {
     /// unauthenticated until [`Unverified::verify`] succeeds.
     pub fn claimed_signer(&self) -> &'a [u8; KEY_LEN] {
         self.signer
+    }
+
+    /// The payload, unauthenticated until [`Unverified::verify`] succeeds.
+    /// It may be read only to decide which key to verify against, and MUST
+    /// NOT be acted on before then.
+    pub fn payload(&self) -> &'a [u8] {
+        self.payload
     }
 
     /// Accepts the object because its hash is `expected`, without checking

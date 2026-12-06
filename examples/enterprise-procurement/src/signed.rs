@@ -168,6 +168,7 @@ pub fn read<S: Store>(
             }
             Body::SchemaDeclaration { .. }
             | Body::LeaseTransfer { .. }
+            | Body::CertifiedTransfer { .. }
             | Body::Checkpoint { .. } => Entry::Other,
         });
     }

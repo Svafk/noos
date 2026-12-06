@@ -16,6 +16,7 @@ independent implementation.
 | Agent (`journal`) | `00 01 02 … 1f` (32 bytes) |
 | First writer | Ed25519 key with the 32-byte seed `07 07 … 07`; public key `ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c` |
 | Second writer | Ed25519 key with the 32-byte seed `08 08 … 08` |
+| Lease authority | Ed25519 key with the 32-byte seed `09 09 … 09` |
 | First epoch | 1 |
 | Content | `a1 00 65 68 65 6c 6c 6f`, that is `{0: "hello"}`; a placeholder, not a value of the state model |
 
@@ -23,7 +24,9 @@ The seeds are public. They are test keys and must never be used for anything
 else.
 
 The genesis position is the agent above, the public key of the first writer
-and epoch 1.
+and epoch 1, with the public key of the lease authority above as its
+authority key. The entries of `valid.txt` do not depend on the authority
+key; those of `certified.txt` do.
 
 ## `valid.txt`
 
@@ -38,6 +41,24 @@ An implementation passes if it accepts the entries in order from the genesis
 position and, when it builds the same entries from the same values, produces
 the same bytes. Ed25519 signatures are deterministic, so the signed bytes are
 reproducible.
+
+## `certified.txt`
+
+Five entries that continue `valid.txt` (from `seq` 9) with certified
+transfers ([`ownership.md`](../../ownership.md)):
+
+1. `handover`: the second writer hands the journal to the first in epoch 3;
+2. `abort`: the second writer continues in epoch 4 with a certificate of
+   abort; epoch 3 is never written in;
+3. a message by the second writer in epoch 4;
+4. `takeover`: the first writer continues in epoch 5 with a certificate of
+   takeover;
+5. a message by the first writer in epoch 5.
+
+The certificates are signed by the lease authority and are carried inside
+the entries. An implementation passes if it accepts these entries after
+those of `valid.txt`, and rejects `abort` when its genesis position has no
+authority key.
 
 ## `invalid.txt`
 
@@ -57,12 +78,13 @@ broken:
 | `envelope` | The bytes are not a signed object of the profile | 3 |
 | `encoding` | The payload, although correctly signed, is not deterministic CBOR | 2 |
 | `signature` | The signature does not verify under the context label and the writer's key | 3.3 |
-| `signer` | The entry is signed by a key that is not the current writer | 3.3, 5.2 |
-| `schema` | The payload, although correctly signed, is not an entry of a defined kind | 4 |
+| `signer` | The entry is signed by a key that is not the current writer, or not the writer its certificate names | 3.3, 5.2 |
+| `schema` | The payload, although correctly signed, is not an entry of a defined kind, or a lease transfer names a key that cannot verify a signature | 4 |
 | `journal` | The entry belongs to another journal | 5.2 |
 | `sequence` | The entry is not the next in sequence | 5.2 |
 | `link` | The entry does not link to its predecessor | 5.2 |
-| `epoch` | The entry was written in another epoch than the current one | 5.2 |
+| `epoch` | The entry was written in another epoch than the current one, or its certificate does not move to a later epoch | 5.2 |
+| `certificate` | The certificate of a certified transfer is not the authority's, or is for another journal or point, or names another writer or epoch than the transfer | 5.2 |
 
 An entry may break more than one rule; the reason given is the one the
 reference implementation reports. An implementation that rejects the entry

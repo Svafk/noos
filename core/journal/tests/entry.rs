@@ -456,6 +456,74 @@ fn a_lease_transfer_must_advance_the_epoch() {
     assert_eq!(Entry::decode(&bytes), Err(Error::EpochNotAdvanced));
 }
 
+/// A certified transfer is a lease transfer with a third field. It is
+/// written in the epoch it moves to, and its next writer, like that of a
+/// handover, must be a key that can verify a signature.
+#[test]
+fn a_certified_transfer_round_trips_and_is_written_in_its_epoch() {
+    let certificate: &[u8] = &[0x84, 0x40, 0xa0, 0x40, 0x40];
+    let entry = Entry {
+        header: header(9),
+        body: Body::CertifiedTransfer {
+            to: [0x22; 32],
+            epoch: 3,
+            certificate,
+        },
+    };
+    let bytes = encode(&entry);
+    let decoded = Entry::decode(&bytes).unwrap();
+    assert_eq!(decoded, entry);
+    assert_eq!(decoded.kind(), Kind::LeaseTransfer);
+
+    let mut buffer = [0u8; 512];
+    for epoch in [2, 4] {
+        let entry = Entry {
+            header: header(9),
+            body: Body::CertifiedTransfer {
+                to: [0x22; 32],
+                epoch,
+                certificate,
+            },
+        };
+        assert_eq!(entry.encode(&mut buffer), Err(Error::CertifiedEpoch));
+    }
+
+    let mut small_order = [0u8; 32];
+    small_order[0] = 1;
+    for body in [
+        Body::LeaseTransfer {
+            to: small_order,
+            epoch: 4,
+        },
+        Body::CertifiedTransfer {
+            to: small_order,
+            epoch: 3,
+            certificate,
+        },
+    ] {
+        let entry = Entry {
+            header: header(9),
+            body,
+        };
+        assert_eq!(entry.encode(&mut buffer), Err(Error::InvalidWriter));
+    }
+
+    // A fourth field is outside the schema.
+    let bytes = raw(|e| {
+        raw_header(e, 8, 9, Kind::LeaseTransfer.code())?;
+        e.map(4)?;
+        e.u64(0)?;
+        e.bytes(&[0x22; 32])?;
+        e.u64(1)?;
+        e.u64(3)?;
+        e.u64(2)?;
+        e.bytes(certificate)?;
+        e.u64(3)?;
+        e.u64(0)
+    });
+    assert_eq!(Entry::decode(&bytes), Err(Error::Fields));
+}
+
 #[test]
 fn a_small_buffer_is_reported() {
     let entry = Entry {

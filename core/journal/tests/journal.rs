@@ -2,6 +2,7 @@
 //! log, and rejecting a log that was modified, cut or reordered.
 
 use ed25519_dalek::SigningKey;
+use pas_journal::certificate::{Certificate, Reason};
 use pas_journal::chain::{self, MAX_ENTRY_LEN, Position};
 use pas_journal::entry::{self, Body, Entry, Header, Kind};
 use pas_journal::envelope::{self, Signer};
@@ -683,4 +684,130 @@ fn the_memory_store_is_append_only() {
         store.read(0, &mut [0u8; 8]),
         Err(MemoryError::BufferTooSmall)
     );
+}
+
+fn authority() -> SigningKey {
+    SigningKey::from_bytes(&[9u8; 32])
+}
+
+/// The certificate the authority issues to continue the journal at
+/// `position` with `writer` in `epoch`.
+fn certify(position: &Position, writer: &SigningKey, epoch: u64, reason: Reason) -> Vec<u8> {
+    let certificate = Certificate {
+        journal: position.journal,
+        seq: position.seq,
+        prev: position.prev,
+        epoch,
+        writer: Signer::public_key(writer),
+        reason,
+    };
+    let mut scratch = [0u8; 256];
+    let mut out = [0u8; 512];
+    let length = certificate
+        .seal(&authority(), &mut scratch, &mut out)
+        .unwrap();
+    out[..length].to_vec()
+}
+
+/// After a handover that the destination never took up, the source
+/// continues with a certificate of abort; a later takeover hands the
+/// journal to another writer. A reader with the authority key accepts the
+/// whole journal, one without it stops at the first certified transfer.
+#[test]
+fn certified_transfers_continue_the_journal_after_abort_and_takeover() {
+    let genesis = genesis().with_authority(Signer::public_key(&authority()));
+    let mut journal = Journal::create(VecStore::default(), genesis).unwrap();
+    let source = writer();
+    let destination = next_writer();
+    let principal_choice = SigningKey::from_bytes(&[0x0b; 32]);
+
+    append(&mut journal, &source, Body::Message(CONTENT)).unwrap();
+    append(
+        &mut journal,
+        &source,
+        Body::LeaseTransfer {
+            to: Signer::public_key(&destination),
+            epoch: 2,
+        },
+    )
+    .unwrap();
+
+    // Abort: the source writes again, in epoch 3, by certificate.
+    let abort = certify(journal.position(), &source, 3, Reason::Abort);
+    let body = Body::CertifiedTransfer {
+        to: Signer::public_key(&source),
+        epoch: 3,
+        certificate: &abort,
+    };
+    // Only the certified writer can append it.
+    assert_eq!(
+        append(&mut journal, &destination, body),
+        Err(Error::NotWriter)
+    );
+    let aborted = append(&mut journal, &source, body).unwrap();
+    assert_eq!(journal.position().epoch, 3);
+    assert_eq!(journal.position().writer, Signer::public_key(&source));
+    append(&mut journal, &source, Body::Message(CONTENT)).unwrap();
+
+    // The destination that was handed epoch 2 can no longer write.
+    assert_eq!(
+        append(&mut journal, &destination, Body::Message(CONTENT)),
+        Err(Error::NotWriter)
+    );
+
+    // Takeover: the principal names another writer, in epoch 4.
+    let takeover = certify(journal.position(), &principal_choice, 4, Reason::Takeover);
+    append(
+        &mut journal,
+        &principal_choice,
+        Body::CertifiedTransfer {
+            to: Signer::public_key(&principal_choice),
+            epoch: 4,
+            certificate: &takeover,
+        },
+    )
+    .unwrap();
+    append(&mut journal, &principal_choice, Body::Message(CONTENT)).unwrap();
+    let end = *journal.position();
+    assert_eq!((end.seq, end.epoch), (6, 4));
+
+    let store = journal.into_store();
+    let mut buffer = vec![0u8; MAX_ENTRY_LEN];
+    assert_eq!(verify(&store, genesis, Some(&end), &mut buffer), Ok(end));
+    assert_eq!(store.indexes[aborted.seq as usize].epoch, 3);
+    assert_eq!(
+        verify(&store, self::genesis(), None, &mut buffer),
+        Err(Error::Chain {
+            seq: aborted.seq,
+            error: chain::Error::NoAuthority
+        })
+    );
+}
+
+/// A certificate attaches to one point of the journal. Once the journal has
+/// moved past it, the certificate is of no use: it cannot cut off the
+/// entries written after the point it names.
+#[test]
+fn a_certificate_does_not_attach_to_another_point() {
+    let genesis = genesis().with_authority(Signer::public_key(&authority()));
+    let mut journal = Journal::create(VecStore::default(), genesis).unwrap();
+    let source = writer();
+    let other = next_writer();
+    append(&mut journal, &source, Body::Message(CONTENT)).unwrap();
+
+    let early = certify(journal.position(), &other, 2, Reason::Takeover);
+    append(&mut journal, &source, Body::Message(CONTENT)).unwrap();
+    let body = Body::CertifiedTransfer {
+        to: Signer::public_key(&other),
+        epoch: 2,
+        certificate: &early,
+    };
+    assert_eq!(
+        append(&mut journal, &other, body),
+        Err(Error::Chain {
+            seq: 2,
+            error: chain::Error::CertificateMismatch
+        })
+    );
+    assert_eq!(journal.position().seq, 2);
 }

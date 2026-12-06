@@ -521,7 +521,13 @@ impl<S: Store> Journal<S> {
         scratch: &mut [u8],
         out: &mut [u8],
     ) -> Result<Appended, Error<S::Error>> {
-        if signer.public_key() != self.position.writer {
+        // A certified transfer is signed by the writer it certifies, in the
+        // epoch it moves to; every other entry by the current writer.
+        let (writer, epoch) = match body {
+            Body::CertifiedTransfer { to, epoch, .. } => (to, epoch),
+            _ => (self.position.writer, self.position.epoch),
+        };
+        if signer.public_key() != writer {
             return Err(Error::NotWriter);
         }
         let seq = self.position.seq;
@@ -532,7 +538,7 @@ impl<S: Store> Journal<S> {
                 journal: self.position.journal,
                 seq,
                 prev: self.position.prev,
-                epoch: self.position.epoch,
+                epoch,
                 at,
             },
             body,

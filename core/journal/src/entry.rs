@@ -70,6 +70,11 @@ pub enum Error {
     ResultBeforeIntent,
     /// A lease transfer does not move to a later epoch.
     EpochNotAdvanced,
+    /// A certified transfer is not written in the epoch it moves to.
+    CertifiedEpoch,
+    /// The next writer of a lease transfer is not a valid Ed25519 public
+    /// key.
+    InvalidWriter,
     /// The output buffer is too small.
     BufferFull,
 }
@@ -87,6 +92,10 @@ impl core::fmt::Display for Error {
             Self::Genesis => f.write_str("prev does not match the position in the journal"),
             Self::ResultBeforeIntent => f.write_str("result does not follow its intent"),
             Self::EpochNotAdvanced => f.write_str("lease transfer to an epoch that is not later"),
+            Self::CertifiedEpoch => {
+                f.write_str("certified transfer not written in the epoch it moves to")
+            }
+            Self::InvalidWriter => f.write_str("next writer is not a valid public key"),
             Self::BufferFull => f.write_str("output buffer too small"),
         }
     }
@@ -229,6 +238,19 @@ pub enum Body<'a> {
         /// The epoch the next writer writes in.
         epoch: u64,
     },
+    /// A lease transfer that the lease authority certifies, after an abort
+    /// or a takeover. It is of kind [`Kind::LeaseTransfer`], is signed by
+    /// the next writer and is written in the next epoch.
+    CertifiedTransfer {
+        /// The public key of the next writer, which signs this entry.
+        to: [u8; KEY_LEN],
+        /// The epoch the next writer writes in, which is the epoch of this
+        /// entry.
+        epoch: u64,
+        /// The signed bytes of the certificate
+        /// ([`Certificate`](crate::certificate::Certificate)).
+        certificate: &'a [u8],
+    },
     /// A checkpoint.
     Checkpoint {
         /// The digest of the encoded state as of this entry.
@@ -250,7 +272,7 @@ impl Body<'_> {
             Body::ActionResult { .. } => Kind::ActionResult,
             Body::MemoryFact(_) => Kind::MemoryFact,
             Body::Grant(_) => Kind::Grant,
-            Body::LeaseTransfer { .. } => Kind::LeaseTransfer,
+            Body::LeaseTransfer { .. } | Body::CertifiedTransfer { .. } => Kind::LeaseTransfer,
             Body::Checkpoint { .. } => Kind::Checkpoint,
             Body::SchemaDeclaration { .. } => Kind::SchemaDeclaration,
         }
@@ -281,8 +303,23 @@ impl<'a> Entry<'a> {
             Body::ActionResult { intent, .. } if intent >= self.header.seq => {
                 Err(Error::ResultBeforeIntent)
             }
-            Body::LeaseTransfer { epoch, .. } if epoch <= self.header.epoch => {
-                Err(Error::EpochNotAdvanced)
+            Body::LeaseTransfer { to, epoch } => {
+                if epoch <= self.header.epoch {
+                    Err(Error::EpochNotAdvanced)
+                } else if !envelope::valid_key(&to) {
+                    Err(Error::InvalidWriter)
+                } else {
+                    Ok(())
+                }
+            }
+            Body::CertifiedTransfer { to, epoch, .. } => {
+                if epoch != self.header.epoch {
+                    Err(Error::CertifiedEpoch)
+                } else if !envelope::valid_key(&to) {
+                    Err(Error::InvalidWriter)
+                } else {
+                    Ok(())
+                }
             }
             _ => Ok(()),
         }
@@ -353,6 +390,19 @@ impl<'a> Entry<'a> {
                 e.bytes(&to).map_err(full)?;
                 e.u64(1).map_err(full)?;
                 e.u64(epoch).map_err(full)
+            }
+            Body::CertifiedTransfer {
+                to,
+                epoch,
+                certificate,
+            } => {
+                e.map(3).map_err(full)?;
+                e.u64(0).map_err(full)?;
+                e.bytes(&to).map_err(full)?;
+                e.u64(1).map_err(full)?;
+                e.u64(epoch).map_err(full)?;
+                e.u64(2).map_err(full)?;
+                e.bytes(certificate).map_err(full)
             }
             Body::Checkpoint { state } => {
                 e.map(1).map_err(full)?;
@@ -432,12 +482,26 @@ impl<'a> Entry<'a> {
                 }
             }
             Kind::LeaseTransfer => {
-                fields(&mut d, 2)?;
+                let count = match d.map() {
+                    Ok(count @ (2 | 3)) => count,
+                    Ok(_) => return Err(Error::Fields),
+                    Err(error) => return Err(Error::Encoding(error)),
+                };
                 field(&mut d, 0)?;
                 let to = *d.bytes_exact().map_err(Error::Encoding)?;
                 field(&mut d, 1)?;
                 let epoch = d.u64().map_err(Error::Encoding)?;
-                Body::LeaseTransfer { to, epoch }
+                if count == 3 {
+                    field(&mut d, 2)?;
+                    let certificate = d.bytes().map_err(Error::Encoding)?;
+                    Body::CertifiedTransfer {
+                        to,
+                        epoch,
+                        certificate,
+                    }
+                } else {
+                    Body::LeaseTransfer { to, epoch }
+                }
             }
             Kind::Checkpoint => {
                 fields(&mut d, 1)?;

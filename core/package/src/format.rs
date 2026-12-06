@@ -289,6 +289,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, FormatError> {
             prev,
             epoch,
             writer,
+            authority: None,
         },
         destination,
         package_id,

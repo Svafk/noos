@@ -77,9 +77,10 @@ pub fn decode(sealed: &Sealed<'_>) -> Result<Decoded, NotModelContent> {
         Body::SchemaDeclaration { model } if model != u64::from(pas_model::SCHEMA_VERSION) => {
             return Err(NotModelContent);
         }
-        Body::LeaseTransfer { .. } | Body::Checkpoint { .. } | Body::SchemaDeclaration { .. } => {
-            Decoded::Other
-        }
+        Body::LeaseTransfer { .. }
+        | Body::CertifiedTransfer { .. }
+        | Body::Checkpoint { .. }
+        | Body::SchemaDeclaration { .. } => Decoded::Other,
     })
 }
 

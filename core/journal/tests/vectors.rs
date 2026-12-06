@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 use ed25519_dalek::SigningKey;
 use pas_journal::cbor::{self, Encoder};
+use pas_journal::certificate::{self, Certificate, Reason};
 use pas_journal::chain::{self, Position};
 use pas_journal::dump::write_entry;
 use pas_journal::entry::{self, Body, Entry, Header, Kind};
@@ -37,14 +38,26 @@ fn writer_b() -> SigningKey {
     SigningKey::from_bytes(&[0x08; 32])
 }
 
+/// The lease authority: the Ed25519 key whose 32-byte seed is all 09.
+fn authority() -> SigningKey {
+    SigningKey::from_bytes(&[0x09; 32])
+}
+
 const FIRST_EPOCH: u64 = 1;
 const SECOND_EPOCH: u64 = 2;
 const KEY: IdempotencyKey = IdempotencyKey([0x1d; 16]);
 /// Illustrative content, `{0: "hello"}`. The journal does not interpret it.
 const CONTENT: &[u8] = &[0xa1, 0x00, 0x65, b'h', b'e', b'l', b'l', b'o'];
+/// The encoding of the identity point of Ed25519, which has small order.
+const SMALL_ORDER_KEY: [u8; 32] = {
+    let mut key = [0u8; 32];
+    key[0] = 1;
+    key
+};
 
 fn genesis() -> Position {
     Position::genesis(agent(), Signer::public_key(&writer_a()), FIRST_EPOCH)
+        .with_authority(Signer::public_key(&authority()))
 }
 
 fn at(seq: u64) -> Timestamp {
@@ -152,6 +165,99 @@ fn position_after(count: usize) -> Position {
         position.accept(bytes).unwrap();
     }
     position
+}
+
+/// A certificate signed by `key`.
+fn certificate(certificate: &Certificate, key: &SigningKey) -> Vec<u8> {
+    let mut scratch = [0u8; 256];
+    let mut out = [0u8; 512];
+    let length = certificate.seal(key, &mut scratch, &mut out).unwrap();
+    out[..length].to_vec()
+}
+
+/// The certificate the authority issues to continue the journal at
+/// `position` with `writer` in `epoch`.
+fn certificate_at(
+    position: &Position,
+    writer: &SigningKey,
+    epoch: u64,
+    reason: Reason,
+) -> Certificate {
+    Certificate {
+        journal: position.journal,
+        seq: position.seq,
+        prev: position.prev,
+        epoch,
+        writer: Signer::public_key(writer),
+        reason,
+    }
+}
+
+/// The entry at `position` with `body`, in `epoch`.
+fn entry_at<'a>(position: &Position, epoch: u64, body: Body<'a>) -> Entry<'a> {
+    Entry {
+        header: Header {
+            journal: position.journal,
+            seq: position.seq,
+            prev: position.prev,
+            epoch,
+            at: at(position.seq),
+        },
+        body,
+    }
+}
+
+/// The continuation of the valid journal with certified transfers: the
+/// second writer hands over to the first, aborts, writes, and the first
+/// writer takes over.
+fn certified() -> Vec<(&'static str, Vec<u8>)> {
+    let a = writer_a();
+    let b = writer_b();
+    let mut position = position_after(9);
+    let mut vectors = Vec::new();
+    let mut push = |name, bytes: Vec<u8>, position: &mut Position| {
+        position.accept(&bytes).unwrap();
+        vectors.push((name, bytes));
+    };
+
+    let handover = Body::LeaseTransfer {
+        to: Signer::public_key(&a),
+        epoch: 3,
+    };
+    let bytes = seal(&entry_at(&position, SECOND_EPOCH, handover), &b);
+    push("handover", bytes, &mut position);
+
+    let abort = certificate(
+        &certificate_at(&position, &b, 4, Reason::Abort),
+        &authority(),
+    );
+    let body = Body::CertifiedTransfer {
+        to: Signer::public_key(&b),
+        epoch: 4,
+        certificate: &abort,
+    };
+    let bytes = seal(&entry_at(&position, 4, body), &b);
+    push("abort", bytes, &mut position);
+
+    let bytes = seal(&entry_at(&position, 4, Body::Message(CONTENT)), &b);
+    push("message-after-abort", bytes, &mut position);
+
+    let takeover = certificate(
+        &certificate_at(&position, &a, 5, Reason::Takeover),
+        &authority(),
+    );
+    let body = Body::CertifiedTransfer {
+        to: Signer::public_key(&a),
+        epoch: 5,
+        certificate: &takeover,
+    };
+    let bytes = seal(&entry_at(&position, 5, body), &a);
+    push("takeover", bytes, &mut position);
+
+    let bytes = seal(&entry_at(&position, 5, Body::Message(CONTENT)), &a);
+    push("message-after-takeover", bytes, &mut position);
+
+    vectors
 }
 
 /// Signs any payload under any context, without the checks of the library,
@@ -447,6 +553,107 @@ fn invalid() -> Vec<Invalid> {
     trailing.push(0x00);
     add("trailing-byte", 1, "envelope", trailing);
 
+    // A lease transfer to a key that cannot verify a signature.
+    let at_7 = position_after(7);
+    let to_small_order = payload(&at_7, FIRST_EPOCH, Kind::LeaseTransfer.code(), |e| {
+        e.map(2)?;
+        e.u64(0)?;
+        e.bytes(&SMALL_ORDER_KEY)?;
+        e.u64(1)?;
+        e.u64(SECOND_EPOCH)
+    });
+    add(
+        "transfer-to-invalid-key",
+        7,
+        "schema",
+        sign_raw(&a, CONTEXT_JOURNAL_ENTRY, &to_small_order),
+    );
+
+    // Certified transfers at the end of the valid journal, where the second
+    // writer writes in epoch 2. Each is signed by the first writer, whom
+    // its certificate names, except where stated.
+    let at_9 = position_after(9);
+    let certified = |certificate: &[u8], to: &SigningKey, epoch: u64, signer: &SigningKey| {
+        let body = Body::CertifiedTransfer {
+            to: Signer::public_key(to),
+            epoch,
+            certificate,
+        };
+        seal(&entry_at(&at_9, epoch, body), signer)
+    };
+    let good = certificate_at(&at_9, &a, 3, Reason::Takeover);
+
+    let other_authority = certificate(&good, &SigningKey::from_bytes(&[0x0a; 32]));
+    add(
+        "certificate-of-another-authority",
+        9,
+        "certificate",
+        certified(&other_authority, &a, 3, &a),
+    );
+
+    let mut payload = [0u8; 256];
+    let length = good.encode(&mut payload).unwrap();
+    let other_context = sign_raw(&authority(), CONTEXT_JOURNAL_ENTRY, &payload[..length]);
+    add(
+        "certificate-under-another-context",
+        9,
+        "certificate",
+        certified(&other_context, &a, 3, &a),
+    );
+
+    let other_journal = Certificate {
+        journal: AgentId([0xbb; 32]),
+        ..good
+    };
+    add(
+        "certificate-for-another-journal",
+        9,
+        "certificate",
+        certified(&certificate(&other_journal, &authority()), &a, 3, &a),
+    );
+
+    let earlier_point = Certificate {
+        seq: 8,
+        prev: position_after(8).prev,
+        ..good
+    };
+    add(
+        "certificate-for-an-earlier-point",
+        9,
+        "certificate",
+        certified(&certificate(&earlier_point, &authority()), &a, 3, &a),
+    );
+
+    let same_epoch = Certificate {
+        epoch: SECOND_EPOCH,
+        ..good
+    };
+    add(
+        "certificate-to-the-current-epoch",
+        9,
+        "epoch",
+        certified(
+            &certificate(&same_epoch, &authority()),
+            &a,
+            SECOND_EPOCH,
+            &a,
+        ),
+    );
+
+    let good_bytes = certificate(&good, &authority());
+    add(
+        "certified-transfer-to-another-writer",
+        9,
+        "certificate",
+        certified(&good_bytes, &b, 3, &a),
+    );
+    add(
+        "certified-transfer-by-another-writer",
+        9,
+        "signer",
+        certified(&good_bytes, &a, 3, &b),
+    );
+
     vectors
 }
 
@@ -462,6 +669,10 @@ fn reason(error: &chain::Error) -> &'static str {
         chain::Error::BrokenLink => "link",
         chain::Error::WrongEpoch { .. } => "epoch",
         chain::Error::SequenceExhausted => "sequence",
+        chain::Error::NoAuthority
+        | chain::Error::Certificate(_)
+        | chain::Error::CertificateMismatch => "certificate",
+        chain::Error::StaleCertificate => "epoch",
         chain::Error::Entry(E::Envelope(V::BadSignature)) => "signature",
         chain::Error::Entry(E::Envelope(V::WrongSigner | V::InvalidKey)) => "signer",
         chain::Error::Entry(E::Envelope(V::Payload(_)) | E::Encoding(_) | E::Content(_)) => {
@@ -493,6 +704,19 @@ fn valid_file() -> String {
          # Genesis position, encoding and keys: see README.md in this directory.\n",
     );
     for (name, bytes) in valid() {
+        writeln!(text, "{name} {}", hex(&bytes)).unwrap();
+    }
+    text
+}
+
+fn certified_file() -> String {
+    let mut text = String::from(
+        "# PAS journal test vectors: certified transfers.\n\
+         # The entries that follow the entries of valid.txt, one per line, in order:\n\
+         # <name> <signed bytes in hexadecimal>.\n\
+         # Genesis position, authority key and certificates: see README.md in this directory.\n",
+    );
+    for (name, bytes) in certified() {
         writeln!(text, "{name} {}", hex(&bytes)).unwrap();
     }
     text
@@ -580,6 +804,40 @@ fn the_valid_journal_is_reproduced_and_verifies() {
 }
 
 #[test]
+fn the_certified_continuation_is_reproduced_and_verifies() {
+    let stored = published("certified.txt", &certified_file());
+
+    let mut position = position_after(9);
+    let mut writers = Vec::new();
+    for fields in data_lines(&stored) {
+        let [_, bytes] = fields.as_slice() else {
+            panic!("malformed line");
+        };
+        let bytes = unhex(bytes);
+        let sealed = position.accept(&bytes).unwrap();
+        writers.push((sealed.writer, sealed.entry.header.epoch));
+    }
+    let a = Signer::public_key(&writer_a());
+    let b = Signer::public_key(&writer_b());
+    // The handover is signed in epoch 2; the abort and the takeover are
+    // signed by the writers they certify, in the epochs they move to. Epoch
+    // 3, to which the handover moved, is never written in.
+    assert_eq!(writers, [(b, 2), (b, 4), (b, 4), (a, 5), (a, 5)]);
+    assert_eq!(position.seq, 14);
+    assert_eq!((position.writer, position.epoch), (a, 5));
+
+    // Without the authority key, the abort is not accepted.
+    let mut position = position_after(9);
+    position.authority = None;
+    let lines: Vec<_> = data_lines(&stored).collect();
+    position.accept(&unhex(lines[0][1])).unwrap();
+    assert_eq!(
+        position.accept(&unhex(lines[1][1])),
+        Err(chain::Error::NoAuthority)
+    );
+}
+
+#[test]
 fn every_invalid_vector_is_rejected_for_its_stated_reason() {
     let stored = published("invalid.txt", &invalid_file());
 
@@ -615,6 +873,51 @@ fn the_readable_export_is_reproduced() {
     assert!(stored.contains("\"kind\":\"action_intent\""));
     assert!(stored.contains("\"class\":\"idempotent\""));
     assert!(stored.contains("\"content\":{\"0\":\"hello\"}"));
+}
+
+/// The vectors of lease transfers fail for the specific rule they are named
+/// after.
+#[test]
+fn the_transfer_vectors_break_the_rule_they_name() {
+    use certificate::Error as C;
+    use chain::Error as H;
+    use envelope::Error as V;
+    let expected = [
+        (
+            "transfer-to-invalid-key",
+            H::Entry(entry::Error::InvalidWriter),
+        ),
+        (
+            "certificate-of-another-authority",
+            H::Certificate(C::Envelope(V::WrongSigner)),
+        ),
+        (
+            "certificate-under-another-context",
+            H::Certificate(C::Envelope(V::BadSignature)),
+        ),
+        ("certificate-for-another-journal", H::CertificateMismatch),
+        ("certificate-for-an-earlier-point", H::CertificateMismatch),
+        ("certificate-to-the-current-epoch", H::StaleCertificate),
+        (
+            "certified-transfer-to-another-writer",
+            H::CertificateMismatch,
+        ),
+        (
+            "certified-transfer-by-another-writer",
+            H::Entry(entry::Error::Envelope(V::WrongSigner)),
+        ),
+    ];
+    let vectors = invalid();
+    for (name, error) in expected {
+        let vector = vectors.iter().find(|vector| vector.name == name).unwrap();
+        assert_eq!(
+            position_after(vector.after)
+                .accept(&vector.bytes)
+                .map(|_| ()),
+            Err(error),
+            "{name}"
+        );
+    }
 }
 
 /// The encoding vectors fail for the specific rule they are named after,

@@ -14,8 +14,9 @@
 
 use pas_model::{AgentId, Digest};
 
+use crate::certificate::{self, Certificate};
 use crate::entry::{self, Body, Entry, GENESIS_PREV, Sealed};
-use crate::envelope::KEY_LEN;
+use crate::envelope::{KEY_LEN, Unverified};
 
 /// The largest signed entry, in bytes.
 ///
@@ -52,6 +53,18 @@ pub enum Error {
     },
     /// The journal cannot hold another entry.
     SequenceExhausted,
+    /// A certified transfer was presented, but the position has no
+    /// authority key to verify its certificate.
+    NoAuthority,
+    /// The certificate of a certified transfer is not a valid certificate
+    /// of the authority.
+    Certificate(certificate::Error),
+    /// The certificate is for another journal or another point of it, or
+    /// the certified transfer does not name the writer and the epoch the
+    /// certificate names.
+    CertificateMismatch,
+    /// The certificate does not move the journal to a later epoch.
+    StaleCertificate,
 }
 
 impl core::fmt::Display for Error {
@@ -68,6 +81,12 @@ impl core::fmt::Display for Error {
                 write!(f, "entry of epoch {found} in epoch {expected}")
             }
             Self::SequenceExhausted => f.write_str("sequence numbers exhausted"),
+            Self::NoAuthority => f.write_str("certified transfer without an authority key"),
+            Self::Certificate(error) => write!(f, "certificate: {error}"),
+            Self::CertificateMismatch => {
+                f.write_str("certificate does not match the transfer or the position")
+            }
+            Self::StaleCertificate => f.write_str("certificate to an epoch that is not later"),
         }
     }
 }
@@ -85,7 +104,13 @@ impl From<entry::Error> for Error {
 /// A position is also what one party tells another about a journal: "it
 /// stood here". Two positions of the same journal with the same `seq` are
 /// equal unless the journal was forked or rewritten.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Equality compares the point in the journal: `journal`, `seq`, `prev`,
+/// `epoch` and `writer`. It ignores `authority`, which is the verifier's
+/// configuration and not something the journal reached: a position read
+/// from a package or learned from the authority equals the position a
+/// verifier reaches with its own authority key.
+#[derive(Debug, Clone, Copy)]
 pub struct Position {
     /// The agent the journal belongs to.
     pub journal: AgentId,
@@ -97,11 +122,28 @@ pub struct Position {
     pub epoch: u64,
     /// The public key of the writer of the current epoch.
     pub writer: [u8; KEY_LEN],
+    /// The public key of the lease authority, whose certificates let a
+    /// writer continue the journal after an abort or a takeover. Without
+    /// it, no certified transfer is accepted.
+    pub authority: Option<[u8; KEY_LEN]>,
 }
+
+impl PartialEq for Position {
+    fn eq(&self, other: &Self) -> bool {
+        self.journal == other.journal
+            && self.seq == other.seq
+            && self.prev == other.prev
+            && self.epoch == other.epoch
+            && self.writer == other.writer
+    }
+}
+
+impl Eq for Position {}
 
 impl Position {
     /// The position of an empty journal: the trust anchor from which a
-    /// journal is verified.
+    /// journal is verified. It has no authority key; see
+    /// [`Position::with_authority`].
     pub const fn genesis(journal: AgentId, writer: [u8; KEY_LEN], epoch: u64) -> Self {
         Self {
             journal,
@@ -109,7 +151,17 @@ impl Position {
             prev: GENESIS_PREV,
             epoch,
             writer,
+            authority: None,
         }
+    }
+
+    /// The same position, with `authority` as the key of the lease
+    /// authority. Like the genesis position, the key is a trust anchor and
+    /// comes from the verifier's configuration, never from a journal or a
+    /// package.
+    pub const fn with_authority(mut self, authority: [u8; KEY_LEN]) -> Self {
+        self.authority = Some(authority);
+        self
     }
 
     /// Checks that `bytes` is the signed entry that continues the journal
@@ -119,12 +171,19 @@ impl Position {
     /// transfer the position names the next writer and the next epoch, so
     /// nothing further signed by the previous writer is accepted.
     ///
+    /// A certified transfer is the exception: it is verified against the
+    /// writer its certificate names, once the certificate has been verified
+    /// against the authority key and found to attach at this position.
+    ///
     /// If the entry is rejected the position is unchanged.
     pub fn accept<'a>(&mut self, bytes: &'a [u8]) -> Result<Sealed<'a>, Error> {
         if bytes.len() > MAX_ENTRY_LEN {
             return Err(Error::TooLarge);
         }
-        let sealed = Entry::open(bytes, &self.writer)?;
+        let (sealed, epoch) = match certificate_of(bytes) {
+            Some(certificate) => self.open_certified(bytes, certificate)?,
+            None => (Entry::open(bytes, &self.writer)?, self.epoch),
+        };
         let header = &sealed.entry.header;
 
         if header.journal != self.journal {
@@ -139,19 +198,62 @@ impl Position {
         if header.prev != self.prev {
             return Err(Error::BrokenLink);
         }
-        if header.epoch != self.epoch {
+        if header.epoch != epoch {
             return Err(Error::WrongEpoch {
-                expected: self.epoch,
+                expected: epoch,
                 found: header.epoch,
             });
         }
 
         self.seq = self.seq.checked_add(1).ok_or(Error::SequenceExhausted)?;
         self.prev = sealed.digest;
-        if let Body::LeaseTransfer { to, epoch } = sealed.entry.body {
+        if let Body::LeaseTransfer { to, epoch } | Body::CertifiedTransfer { to, epoch, .. } =
+            sealed.entry.body
+        {
             self.writer = to;
             self.epoch = epoch;
         }
         Ok(sealed)
+    }
+
+    /// Verifies a certified transfer, and returns it with the epoch it must
+    /// be written in.
+    fn open_certified<'a>(
+        &self,
+        bytes: &'a [u8],
+        certificate: &[u8],
+    ) -> Result<(Sealed<'a>, u64), Error> {
+        let authority = self.authority.ok_or(Error::NoAuthority)?;
+        let certificate = Certificate::open(certificate, &authority).map_err(Error::Certificate)?;
+        if certificate.journal != self.journal
+            || certificate.seq != self.seq
+            || certificate.prev != self.prev
+        {
+            return Err(Error::CertificateMismatch);
+        }
+        if certificate.epoch <= self.epoch {
+            return Err(Error::StaleCertificate);
+        }
+        let sealed = Entry::open(bytes, &certificate.writer)?;
+        match sealed.entry.body {
+            Body::CertifiedTransfer { to, epoch, .. }
+                if to == certificate.writer && epoch == certificate.epoch => {}
+            _ => return Err(Error::CertificateMismatch),
+        }
+        Ok((sealed, certificate.epoch))
+    }
+}
+
+/// The certificate carried by `bytes`, if they are a certified transfer.
+///
+/// The payload is decoded before its signature is verified, only to find
+/// the certificate, which names the key to verify the entry against.
+/// Nothing else is taken from it. Bytes that do not decode are left to the
+/// ordinary path, which rejects them.
+fn certificate_of(bytes: &[u8]) -> Option<&[u8]> {
+    let unverified = Unverified::parse(bytes).ok()?;
+    match Entry::decode(unverified.payload()).ok()?.body {
+        Body::CertifiedTransfer { certificate, .. } => Some(certificate),
+        _ => None,
     }
 }

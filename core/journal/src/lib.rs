@@ -11,6 +11,8 @@
 //! - [`envelope`]: the signature envelope, a restricted profile of
 //!   `COSE_Sign1` with Ed25519;
 //! - [`entry`]: the common header and the eight kinds of entry;
+//! - [`certificate`]: certificates of the lease authority, by which a
+//!   writer continues a journal after an abort or a takeover;
 //! - [`chain`]: the rule by which one signed entry continues a journal;
 //! - [`store`]: the storage trait, and a fixed-capacity store in memory;
 //! - [`journal`]: verifying a stored journal and appending to it.
@@ -18,14 +20,15 @@
 //! With the `std` feature, `dump` exports verified entries as JSON Lines
 //! for reading. The export is not normative.
 //!
-//! The rules of ownership (lease, fencing, fork) build on the lease
-//! transfer entry and are not implemented here yet.
+//! The lease authority itself, which decides who holds the lease, is the
+//! `pas-lease` crate (`specification/ownership.md`).
 
 #![no_std]
 
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod certificate;
 pub mod chain;
 #[cfg(feature = "std")]
 pub mod dump;

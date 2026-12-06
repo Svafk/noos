@@ -314,13 +314,13 @@ hold. A verifier MUST check all of them and reject the entry otherwise.
 6. The `epoch` of the entry is equal to the `epoch` of the position.
 
 A certified transfer is accepted by other rules, because it is signed by
-the next writer and written in the next epoch. A signed entry whose key is
-not the `writer` of the position is a certified transfer that continues the
-journal if all of the following hold, and is rejected otherwise:
+the next writer and written in the next epoch. A signed object whose
+payload is an entry (section 4) of kind lease transfer with a certificate
+is a certified transfer. It continues the journal if all of the following
+hold, and is rejected otherwise:
 
 1. The signed bytes are at most 65536 bytes long.
-2. The position has an `authority`, and the payload of the entry is an
-   entry (section 4) of kind lease transfer with a certificate.
+2. The position has an `authority`.
 3. The certificate verifies as a signed object under
    `pas.lease.certificate.v0` against the `authority` of the position
    (section 3.3).
@@ -331,8 +331,10 @@ journal if all of the following hold, and is rejected otherwise:
    and epoch as the certificate, and its `journal`, `seq`, `prev` and
    `epoch` are those of the certificate.
 
-The payload of an entry is not acted on, except to find its certificate,
-before the entry has been verified.
+The payload of an entry is read before its signature is verified only to
+find whether it carries a certificate, which names the key to verify it
+against; nothing else is taken from it before verification. Every other
+signed object is accepted by the rules above.
 
 The position after the entry has `seq` increased by one and `prev` equal to
 the hash of the signed bytes of the entry. If the entry is a lease transfer,
