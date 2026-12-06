@@ -8,6 +8,7 @@ under a stale epoch.
 | --- | --- |
 | [`catalog.md`](catalog.md) | The negative cases: precondition, attack or fault, expected rejection, and the part of PAS each case binds to. |
 | [`journal/`](journal/) (`pas-conformance-journal`) | The cases bound to the journal, run against `pas-journal`; the two that need an engine on disk also against `pas-storage-stoolap`. |
+| [`testbed/`](testbed/) (`pas-conformance-testbed`) | The world around the runtimes in a migration test: lease authority, fencing gateway, a fake ERP that makes each write once per key, the effect ledger, an approver and one clock, served to each node over its stdin and stdout. Its wire format is not part of PAS. |
 
 Each test is named after the case it implements (`n_tam_01_…` for
 N-TAM-01). Each case also has an accepting twin (`n_tam_01_twin`): the same

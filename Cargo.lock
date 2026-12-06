@@ -804,6 +804,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pas-conformance-testbed"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "pas-cbor",
+ "pas-journal",
+ "pas-lease",
+ "pas-model",
+]
+
+[[package]]
 name = "pas-journal"
 version = "0.0.0"
 dependencies = [

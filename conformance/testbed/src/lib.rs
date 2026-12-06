@@ -1,0 +1,349 @@
+//! The world around two runtimes in a migration test: the parties that the
+//! catalogue requires to sit outside the runtime (`conformance/catalog.md`,
+//! Limits).
+//!
+//! - The lease authority, `pas_lease::authority::Authority`.
+//! - The fencing gateway, `pas_lease::gateway::Gateway`, in front of every
+//!   ERP call.
+//! - A fake ERP that makes each write once per idempotency key and answers
+//!   lookups by key.
+//! - The effect ledger: every call the ERP made. It is the only count a
+//!   test relies on.
+//! - An approver that grants only when the test tells it to.
+//! - One clock. The authority, the gateway and the nodes read the time from
+//!   it, so `Holder::may_act` in a node and the gateway's check of expiry
+//!   agree.
+//!
+//! The test process holds a [`Testbed`] and serves each node over the
+//! node's stdin and stdout with [`serve`]; a node talks to it with
+//! [`wire::Client`].
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ed25519_dalek::SigningKey;
+use pas_journal::envelope::Unverified;
+use pas_lease::authority::{self, MAX_CERTIFICATE_LEN, Outcome};
+use pas_lease::gateway::{CredentialRequest, Denial, Gateway, GatewayId};
+use pas_model::effect::ToolCall;
+use pas_model::{Digest, IdempotencyKey, Timestamp, Value, codec, decode_strict};
+
+pub mod wire;
+
+use wire::{Call, Decision, Denied, Failure, Refused, Reply};
+
+/// The authority of the testbed: up to four agents.
+pub type Authority = authority::Authority<SigningKey, 4>;
+
+/// The gateway of the testbed: up to four agents, 256 requests per epoch.
+pub type Fence = Gateway<4, 256>;
+
+/// The testbed's clock, in milliseconds. Clones share the time.
+#[derive(Debug, Clone, Default)]
+pub struct Clock(Arc<AtomicU64>);
+
+impl Clock {
+    /// A clock that reads `start`.
+    pub fn new(start: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(start)))
+    }
+
+    /// The time now.
+    pub fn now(&self) -> Timestamp {
+        Timestamp(self.0.load(Ordering::SeqCst))
+    }
+
+    /// Sets the time. The clock does not go back.
+    pub fn set(&self, now: u64) {
+        self.0.fetch_max(now, Ordering::SeqCst);
+    }
+
+    /// Moves the time on by `milliseconds`.
+    pub fn advance(&self, milliseconds: u64) {
+        self.0.fetch_add(milliseconds, Ordering::SeqCst);
+    }
+}
+
+/// One call the ERP made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Effect {
+    /// The tool.
+    pub tool: String,
+    /// The key it was made under.
+    pub key: IdempotencyKey,
+    /// The digest of the call.
+    pub call: Digest,
+    /// Whether it changed the ERP; a read did not.
+    pub write: bool,
+    /// When, by the testbed's clock.
+    pub at: Timestamp,
+}
+
+/// What goes wrong with the next write, once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// The ERP makes the call, and the answer is lost.
+    LoseReply,
+    /// The call never reaches the ERP.
+    NeverArrives,
+}
+
+/// A fake ERP. A read returns a fixed value. A write is made once per
+/// idempotency key: the same call again returns the first result without
+/// another effect, and another call under the same key is refused.
+#[derive(Debug, Clone, Default)]
+pub struct Erp {
+    reads: BTreeMap<String, Value>,
+    writes: BTreeMap<String, Value>,
+    made: BTreeMap<IdempotencyKey, (Digest, Value)>,
+    ledger: Vec<Effect>,
+    fault: Option<Fault>,
+}
+
+impl Erp {
+    /// An ERP with no tools.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a read tool that returns `value`.
+    pub fn read(mut self, tool: &str, value: Value) -> Self {
+        self.reads.insert(tool.into(), value);
+        self
+    }
+
+    /// Adds a write tool whose effect returns `result`.
+    pub fn write(mut self, tool: &str, result: Value) -> Self {
+        self.writes.insert(tool.into(), result);
+        self
+    }
+
+    /// Makes the next write fail with `fault`.
+    pub fn fail_next_write(&mut self, fault: Fault) {
+        self.fault = Some(fault);
+    }
+
+    /// Every call the ERP made, in order.
+    pub fn ledger(&self) -> &[Effect] {
+        &self.ledger
+    }
+
+    /// How many writes of `tool` the ERP made.
+    pub fn writes_of(&self, tool: &str) -> usize {
+        self.ledger
+            .iter()
+            .filter(|effect| effect.write && effect.tool == tool)
+            .count()
+    }
+
+    /// The result of the write made under `key`, if one was.
+    pub fn lookup(&self, key: &IdempotencyKey) -> Option<&Value> {
+        self.made.get(key).map(|(_, result)| result)
+    }
+
+    /// Makes `call` under `key` at `now`.
+    pub fn call(
+        &mut self,
+        key: IdempotencyKey,
+        call: &ToolCall,
+        now: Timestamp,
+    ) -> Result<Value, Failure> {
+        let tool = call.tool.0.as_str();
+        let digest = call.digest();
+        if let Some(value) = self.reads.get(tool) {
+            self.ledger.push(Effect {
+                tool: tool.into(),
+                key,
+                call: digest,
+                write: false,
+                at: now,
+            });
+            return Ok(value.clone());
+        }
+        let result = self.writes.get(tool).ok_or(Failure::UnknownTool)?.clone();
+        if let Some((made, result)) = self.made.get(&key) {
+            return if *made == digest {
+                Ok(result.clone())
+            } else {
+                Err(Failure::KeyReused)
+            };
+        }
+        if self.fault == Some(Fault::NeverArrives) {
+            self.fault = None;
+            return Err(Failure::Lost);
+        }
+        self.made.insert(key, (digest, result.clone()));
+        self.ledger.push(Effect {
+            tool: tool.into(),
+            key,
+            call: digest,
+            write: true,
+            at: now,
+        });
+        if self.fault.take() == Some(Fault::LoseReply) {
+            return Err(Failure::Lost);
+        }
+        Ok(result)
+    }
+}
+
+/// A human approver who decides only when the test says so.
+#[derive(Debug, Clone)]
+pub struct Approver {
+    name: String,
+    answer: Option<bool>,
+    decided: Vec<(u32, Digest, bool)>,
+}
+
+impl Approver {
+    /// An approver called `name`, who has not decided anything.
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            answer: None,
+            decided: Vec::new(),
+        }
+    }
+
+    /// From now on, grants every request.
+    pub fn grant(&mut self) {
+        self.answer = Some(true);
+    }
+
+    /// From now on, denies every request.
+    pub fn deny(&mut self) {
+        self.answer = Some(false);
+    }
+
+    /// Every decision given: the step, the call's digest, and whether it was
+    /// granted.
+    pub fn decided(&self) -> &[(u32, Digest, bool)] {
+        &self.decided
+    }
+
+    fn ask(&mut self, step: u32, call: Digest) -> Decision {
+        match self.answer {
+            None => Decision::Pending,
+            Some(granted) => {
+                self.decided.push((step, call, granted));
+                if granted {
+                    Decision::Granted(self.name.clone())
+                } else {
+                    Decision::Denied(self.name.clone())
+                }
+            }
+        }
+    }
+}
+
+/// The world of one test.
+#[derive(Debug)]
+pub struct Testbed {
+    /// The lease authority.
+    pub authority: Authority,
+    /// The gateway in front of the ERP.
+    pub gateway: Fence,
+    /// The ERP.
+    pub erp: Erp,
+    /// The approver.
+    pub approver: Approver,
+    clock: Clock,
+}
+
+impl Testbed {
+    /// A testbed whose authority, gateway with id `gateway`, ERP and
+    /// approver all read the time from `clock`.
+    pub fn new(
+        authority: Authority,
+        gateway: GatewayId,
+        erp: Erp,
+        approver: Approver,
+        clock: Clock,
+    ) -> Self {
+        Self {
+            authority,
+            gateway: Fence::new(gateway),
+            erp,
+            approver,
+            clock,
+        }
+    }
+
+    /// The clock.
+    pub fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
+    /// Answers one call.
+    pub fn handle(&mut self, call: &Call) -> Reply {
+        let now = self.clock.now();
+        match call {
+            Call::Now => Reply::Now(now),
+            Call::Lease(request) => {
+                let mut out = [0u8; MAX_CERTIFICATE_LEN];
+                match self.authority.submit(request, now, &mut out) {
+                    Ok(outcome) => {
+                        let certificate = match outcome {
+                            Outcome::Aborted { certificate, .. }
+                            | Outcome::TakenOver { certificate, .. } => out[..certificate].to_vec(),
+                            _ => Vec::new(),
+                        };
+                        Reply::Accepted {
+                            outcome,
+                            certificate,
+                        }
+                    }
+                    Err(refusal) => Reply::Refused(Refused::from(&refusal)),
+                }
+            }
+            Call::Inspect(agent) => Reply::Record(self.authority.inspect(agent).copied()),
+            Call::Erp { credential, call } => match self.erp_call(credential, call, now) {
+                Ok(result) => Reply::Result(codec::encode(&result)),
+                Err(failure) => Reply::Failed(failure),
+            },
+            Call::Lookup(key) => Reply::Found(self.erp.lookup(key).map(codec::encode)),
+            Call::Approve { step, call } => Reply::Decision(self.approver.ask(*step, *call)),
+        }
+    }
+
+    fn erp_call(
+        &mut self,
+        credential: &[u8],
+        call: &[u8],
+        now: Timestamp,
+    ) -> Result<Value, Failure> {
+        let denied = |denial: Denial| Failure::Denied(Denied::from(&denial));
+        // The gateway needs the record of the agent the request names.
+        let journal = Unverified::parse(credential)
+            .ok()
+            .and_then(|unverified| CredentialRequest::decode(unverified.payload()).ok())
+            .map(|request| request.journal);
+        let record = journal.and_then(|journal| self.authority.inspect(&journal));
+        let admitted = self
+            .gateway
+            .admit(credential, record, now)
+            .map_err(denied)?;
+        let call = decode_strict::<ToolCall>(call).map_err(|_| Failure::Malformed)?;
+        self.erp.call(admitted.key, &call, now)
+    }
+}
+
+/// Answers the calls of one node until it closes the connection. The
+/// testbed is locked for each call, so several nodes can be served at once.
+pub fn serve(
+    testbed: &Mutex<Testbed>,
+    mut reader: impl Read,
+    mut writer: impl Write,
+) -> Result<(), wire::Error> {
+    while let Some(frame) = wire::read_frame(&mut reader)? {
+        let call = Call::decode(&frame)?;
+        let reply = testbed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .handle(&call);
+        wire::write_frame(&mut writer, &reply.encode())?;
+    }
+    Ok(())
+}

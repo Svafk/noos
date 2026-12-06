@@ -1,0 +1,18 @@
+[package]
+name = "pas-conformance-testbed"
+description = "PAS test world: lease authority, fencing gateway, fake ERP, effect ledger, approver and clock, served to runtimes over stdin and stdout"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pas-cbor = { path = "../../core/cbor" }
+pas-journal = { path = "../../core/journal" }
+pas-lease = { path = "../../core/lease" }
+pas-model = { path = "../../core/model" }
+# The authority's signing key.
+ed25519-dalek = { version = "3.0.0", default-features = false }
+
+[lints]
+workspace = true
