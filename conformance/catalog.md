@@ -1,9 +1,9 @@
 # Negative conformance catalogue
 
 Status: draft. This catalogue lists cases that a PAS runtime must **reject or
-survive without harm**. It defines the cases; the tests that run them are
-written against the reference runtime later and cite the case identifiers
-used here.
+survive without harm**. It defines the cases; the tests that run them cite
+the case identifiers used here, and [`README.md`](README.md) lists which
+cases run, where, and what the others wait for.
 
 Every case has the same parts:
 
