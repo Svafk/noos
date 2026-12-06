@@ -1,5 +1,5 @@
 //! Storage scale measurement: one memory table with vectors, loaded into
-//! Stoolap and into SQLite, then checkpointed, closed and opened again.
+//! Stoolap, then checkpointed, closed and opened again.
 //!
 //! ```text
 //! pas-storage-scale all <workdir> [rows]      measure everything, print Markdown
@@ -14,26 +14,23 @@
 //! Cases:
 //!
 //! - `stoolap-plain`: Stoolap, no vector index;
-//! - `stoolap-hnsw`: Stoolap, HNSW index created after the rows are loaded;
-//! - `sqlite`: SQLite, vectors stored as BLOBs. SQLite has no vector index;
-//!   nearest neighbours are found by reading every row.
+//! - `stoolap-hnsw`: Stoolap, HNSW index created after the rows are loaded.
 
 mod data;
-mod sqlite;
 mod stoolap_engine;
 
 use std::path::Path;
 use std::time::Instant;
 use std::{env, fs, process};
 
-/// The rows inserted per transaction, in both engines.
+/// The rows inserted per transaction.
 pub const BATCH: usize = 1000;
 /// How many nearest neighbours a query asks for.
 pub const NEIGHBOURS: usize = 20;
 /// How many nearest-neighbour queries follow the first one.
 pub const WARM_QUERIES: usize = 5;
 
-const CASES: [&str; 3] = ["stoolap-plain", "stoolap-hnsw", "sqlite"];
+const CASES: [&str; 2] = ["stoolap-plain", "stoolap-hnsw"];
 const DIMENSIONS: [usize; 2] = [384, 1024];
 
 /// Named measurements of one phase, in the order they were taken.
@@ -71,7 +68,6 @@ fn load(case: &str, dim: usize, rows: usize, dir: &Path) -> Result<Measurements,
     let mut measurements = match case {
         "stoolap-plain" => stoolap_engine::load(dir, dim, rows, false)?,
         "stoolap-hnsw" => stoolap_engine::load(dir, dim, rows, true)?,
-        "sqlite" => sqlite::load(dir, dim, rows)?,
         _ => return Err(format!("unknown case {case}")),
     };
     measurements.push(("disk_bytes", dir_bytes(dir)? as f64));
@@ -81,7 +77,6 @@ fn load(case: &str, dim: usize, rows: usize, dir: &Path) -> Result<Measurements,
 fn reopen(case: &str, dim: usize, dir: &Path) -> Result<Measurements, String> {
     match case {
         "stoolap-plain" | "stoolap-hnsw" => stoolap_engine::reopen(dir, dim),
-        "sqlite" => sqlite::reopen(dir, dim),
         _ => Err(format!("unknown case {case}")),
     }
 }

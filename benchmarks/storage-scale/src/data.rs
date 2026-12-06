@@ -1,4 +1,4 @@
-//! The data set: deterministic rows, the same for both engines.
+//! The data set: deterministic rows, the same in every run.
 
 /// One row of the memory table.
 pub struct MemoryRow {
@@ -58,15 +58,4 @@ pub fn row(version_id: i64, dim: usize) -> MemoryRow {
 /// embedding, so the nearest neighbour is known to be row 1.
 pub fn query_vector(dim: usize) -> Vec<f32> {
     embedding(1, dim)
-}
-
-/// The cosine distance between two vectors.
-pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
-    let (mut dot, mut norm_a, mut norm_b) = (0.0f32, 0.0f32, 0.0f32);
-    for (x, y) in a.iter().zip(b) {
-        dot += x * y;
-        norm_a += x * x;
-        norm_b += y * y;
-    }
-    1.0 - dot / (norm_a.sqrt() * norm_b.sqrt())
 }
