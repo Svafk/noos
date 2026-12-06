@@ -71,15 +71,9 @@ impl Failure {
     /// refusal, the rule, as stable names a test can compare.
     pub fn outcome(&self) -> String {
         match self {
-            Failure::Refused(error) => {
-                let name = format!("{error:?}");
-                format!(
-                    "refused {}",
-                    kebab(name.strip_prefix("Package(").unwrap_or(&name))
-                )
-            }
+            Failure::Refused(error) => format!("refused {}", refusal(error)),
             Failure::NeedsHuman(_) => "needs-human".into(),
-            Failure::Authority(refused) => format!("authority {}", kebab(&format!("{refused:?}"))),
+            Failure::Authority(refused) => format!("authority {}", authority_refusal(refused)),
             Failure::Superseded => "superseded".into(),
             Failure::Stopped(stop) => format!("stopped {}", stop.name()),
             Failure::Other(_) => "failed".into(),
@@ -87,17 +81,65 @@ impl Failure {
     }
 }
 
-/// The leading identifier of a `Debug` text, in lower case with words
-/// joined by hyphens: `NotNewer { .. }` becomes `not-newer`.
-fn kebab(debug: &str) -> String {
-    let mut out = String::new();
-    for c in debug.chars().take_while(char::is_ascii_alphanumeric) {
-        if c.is_ascii_uppercase() && !out.is_empty() {
-            out.push('-');
-        }
-        out.push(c.to_ascii_lowercase());
+/// The stable name of the rule a package was refused under. The names are
+/// written out, so that renaming an error changes none of them.
+const fn refusal(error: &pas_migration::accept::Error) -> &'static str {
+    use pas_migration::accept::Error as Accept;
+    use pas_package::open::Error as Open;
+    match error {
+        Accept::NotHandedToMe => "not-handed-to-me",
+        Accept::Replayed => "replayed",
+        Accept::NotNewer { .. } => "not-newer",
+        Accept::Package(error) => match error {
+            Open::Envelope(_) => "envelope",
+            Open::NotEncryptedForMe => "not-encrypted-for-me",
+            Open::Decrypt => "decrypt",
+            Open::Inner(_) => "inner",
+            Open::ManifestEnvelope(_) => "manifest-envelope",
+            Open::Manifest(_) => "manifest",
+            Open::NotForMe => "not-for-me",
+            Open::WrongAgent => "wrong-agent",
+            Open::HeadMismatch => "head-mismatch",
+            Open::Sections => "sections",
+            Open::Section(_) => "section",
+            Open::Journal(_) => "journal",
+            Open::EmptyJournal => "empty-journal",
+            Open::ManifestSignature => "manifest-signature",
+            Open::Content(_) => "content",
+            Open::State(_) => "state",
+            Open::Checkpoint => "checkpoint",
+            Open::Agreement(_) => "agreement",
+            Open::Artefacts => "artefacts",
+            Open::Extensions => "extensions",
+        },
     }
-    out
+}
+
+/// The stable name of a refusal of the lease authority.
+const fn authority_refusal(refused: &wire::Refused) -> &'static str {
+    use wire::Refused;
+    match refused {
+        Refused::Request => "request",
+        Refused::UnknownAgent => "unknown-agent",
+        Refused::AlreadyRegistered => "already-registered",
+        Refused::Full => "full",
+        Refused::Signature => "signature",
+        Refused::StaleEpoch { .. } => "stale-epoch",
+        Refused::NotActive => "not-active",
+        Refused::NotPending => "not-pending",
+        Refused::WrongInstance => "wrong-instance",
+        Refused::NoHandover => "no-handover",
+        Refused::Replayed => "replayed",
+        Refused::DeadlinePassed => "deadline-passed",
+        Refused::NotExpired => "not-expired",
+        Refused::Chain => "chain",
+        Refused::WrongEntry => "wrong-entry",
+        Refused::EpochExhausted => "epoch-exhausted",
+        Refused::Certificate => "certificate",
+        Refused::InvalidKey => "invalid-key",
+        Refused::Unknown(_) => "unknown",
+        Refused::UnknownOutcome(_) => "unknown-outcome",
+    }
 }
 
 impl fmt::Display for Failure {
@@ -403,6 +445,14 @@ impl<R: Read, W: Write> Node<R, W> {
     fn since_authority(&mut self) -> Result<Vec<Vec<u8>>, Failure> {
         let head = self.inspect()?.head;
         let end = self.journal.position().seq;
+        if end < head.seq {
+            // The authority has seen entries this journal does not hold: a
+            // request from it would report nothing and act behind them.
+            return Err(Failure::Other(format!(
+                "the journal ends at {end}, before the authority's head {}",
+                head.seq
+            )));
+        }
         let mut buffer = vec![0u8; MAX_ENTRY_LEN];
         (head.seq..end)
             .map(|seq| {
@@ -719,6 +769,20 @@ impl<R: Read, W: Write> Node<R, W> {
                     .ok_or_else(|| Failure::Other(format!("entry {seq} missing")))
             })
             .collect()
+    }
+
+    /// The sequence number of the journal's last checkpoint entry: for a
+    /// fenced source, the one its lease transfer follows.
+    fn last_checkpoint(&self) -> Result<u64, Failure> {
+        let mut position = genesis(self.config.authority);
+        let mut last = None;
+        for bytes in self.entries()? {
+            let sealed = position.accept(&bytes).map_err(fail("journal"))?;
+            if matches!(sealed.entry.body, Body::Checkpoint { .. }) {
+                last = Some(sealed.entry.header.seq);
+            }
+        }
+        last.ok_or_else(|| Failure::Other("a fenced journal without a checkpoint".into()))
     }
 
     /// Checks the state against itself and against the journal it was
@@ -1210,7 +1274,7 @@ pub fn restart<R: Read, W: Write>(
             let (_, destination) = plan
                 .migrate
                 .ok_or_else(|| Failure::Other("a fenced source needs its destination".into()))?;
-            let checkpoint = node.journal.position().seq.saturating_sub(2);
+            let checkpoint = node.last_checkpoint()?;
             let epoch = node.hand_over(&destination, package, checkpoint)?;
             node.after_sealing(epoch, plan.abort)
         }
@@ -1243,7 +1307,7 @@ pub fn restart<R: Read, W: Write>(
             let (_, destination) = plan.migrate.ok_or_else(|| {
                 Failure::Other("a source in handover needs its destination".into())
             })?;
-            let checkpoint = node.journal.position().seq.saturating_sub(2);
+            let checkpoint = node.last_checkpoint()?;
             node.seal(&destination, package, checkpoint)?;
             Ok(Finish::Migrated)
         }
@@ -1268,31 +1332,35 @@ fn open_kept(kept: &Path, keys: &Keys, config: &Config) -> Result<Verified, Fail
 }
 
 /// A holder's journal, verified up to the authority's head, and its
-/// snapshot, which must match the journal's length. A destination whose
-/// store does not hold the journal imports it again from the package it
-/// kept.
+/// snapshot, which must match the journal's length.
+///
+/// A destination whose store holds no journal imports it again from the
+/// package it kept, but only while the authority's head is still the
+/// package's (PAS-0003 §7): once the authority has seen entries after it,
+/// the package cannot give them back. Any other store that does not reach
+/// the authority's head is left as it is, and the node goes no further.
 fn reopen(
     config: &Config,
     keys: Option<&Keys>,
     record: &Record,
 ) -> Result<(Journal<StoolapStore>, State), Failure> {
     let known = record.head.with_authority(config.authority);
-    let mut buffer = vec![0u8; MAX_ENTRY_LEN];
-    let opened = Journal::open(
-        open_store(&config.path("journal"))?,
-        genesis(config.authority),
-        Some(&known),
-        &mut buffer,
-    );
-    let journal = match (opened, keys) {
-        (Ok(journal), _) => journal,
-        (Err(_), Some(keys)) => {
-            let verified = open_kept(&config.path("package"), keys, config)?;
-            let journal = import(config, &verified)?;
-            return Ok((journal, verified.state));
+    let store = open_store(&config.path("journal"))?;
+    let empty = store.len().map_err(fail("journal store"))? == 0;
+    if let (true, Some(keys)) = (empty, keys) {
+        let verified = open_kept(&config.path("package"), keys, config)?;
+        if verified.manifest.head != known {
+            return Err(Failure::Other(
+                "the journal is gone, and the authority has seen entries after the package".into(),
+            ));
         }
-        (Err(error), None) => return Err(fail("journal")(error)),
-    };
+        drop(store);
+        let journal = import(config, &verified)?;
+        return Ok((journal, verified.state));
+    }
+    let mut buffer = vec![0u8; MAX_ENTRY_LEN];
+    let journal = Journal::open(store, genesis(config.authority), Some(&known), &mut buffer)
+        .map_err(fail("journal"))?;
     let bytes = fs::read(config.path(SNAPSHOT)).map_err(fail("snapshot"))?;
     let (seq, state) = bytes
         .split_first_chunk::<8>()

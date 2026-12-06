@@ -10,6 +10,9 @@
 
 mod common;
 
+use std::fs;
+use std::path::Path;
+
 use common::*;
 use enterprise_procurement::Point;
 use pas_conformance_testbed::Fault;
@@ -136,6 +139,99 @@ fn n_flt_03_a_destination_stopped_at_each_boundary_goes_on_when_started_again() 
         assert_eq!(exit.code, DONE, "{stop}: second restart");
         assert_eq!(writes(&world), (1, 1), "{stop}");
     }
+}
+
+/// Copies the directory `from` to `to`, files only, as a backup would.
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A migration during the submission whose answer was lost, with the
+/// destination stopped at `stop`.
+fn destination_stopped_at(name: &str, stop: &str) -> World {
+    let world = World::new(name);
+    {
+        let mut testbed = world.testbed();
+        testbed.approver.grant();
+        testbed.erp.fail_next_write(Fault::LoseReply);
+    }
+    assert_eq!(
+        world.run(Point::DuringSubmission, false, &mut nothing).code,
+        DONE
+    );
+    let exit = world.launch(
+        "receive",
+        world.destination_arguments("package"),
+        Some(stop),
+        &mut nothing,
+        &mut never,
+    );
+    assert_eq!(exit.code, STOPPED);
+    world
+}
+
+#[test]
+fn n_flt_03_a_destination_whose_journal_is_gone_imports_it_again_only_before_reporting() {
+    // Stopped after its activation, the authority's head is still the
+    // package's: the destination imports the journal again from the
+    // package it kept and goes on.
+    let world = destination_stopped_at("gone-before", "activate");
+    let package = world.opened().manifest.package_id;
+    fs::remove_dir_all(world.path("destination").join("journal")).unwrap();
+    let exit = restart_destination(&world);
+    assert_eq!(exit.code, DONE);
+    check_completed(&world, package);
+
+    // Stopped after the reconciliation, the authority has seen its entries
+    // after the package: the package cannot give them back, and the
+    // destination goes no further.
+    let world = destination_stopped_at("gone-after", "reconcile");
+    assert!(world.record().head.seq > world.opened().manifest.head.seq);
+    let effects = world.testbed().erp.ledger().len();
+    fs::remove_dir_all(world.path("destination").join("journal")).unwrap();
+    let exit = restart_destination(&world);
+    assert_eq!(exit.code, FAILED);
+    assert_eq!(exit.outcome, "failed");
+    assert_eq!(world.testbed().erp.ledger().len(), effects);
+}
+
+#[test]
+fn n_flt_03_a_destination_whose_journal_is_rolled_back_goes_no_further() {
+    // A copy of the destination's journal taken before it reported its
+    // acceptance replaces the journal after it did: the store ends before
+    // the authority's head, and is left as it is.
+    let world = destination_stopped_at("rolled-back", "activate");
+    let journal = world.path("destination").join("journal");
+    copy_dir(&journal, &world.path("earlier"));
+    let exit = world.launch(
+        "restart",
+        world.destination_arguments("package"),
+        Some("reconcile"),
+        &mut nothing,
+        &mut never,
+    );
+    assert_eq!(exit.code, STOPPED);
+    let effects = world.testbed().erp.ledger().len();
+    assert!(world.record().head.seq > world.opened().manifest.head.seq);
+
+    fs::remove_dir_all(&journal).unwrap();
+    copy_dir(&world.path("earlier"), &journal);
+    let length = fs::read_dir(&journal).unwrap().count();
+    let exit = restart_destination(&world);
+    assert_eq!(exit.code, FAILED);
+    assert_eq!(exit.outcome, "failed");
+    assert!(exit.stderr.contains("Truncated"), "{}", exit.stderr);
+    assert_eq!(world.testbed().erp.ledger().len(), effects);
+    assert_eq!(fs::read_dir(&journal).unwrap().count(), length);
 }
 
 #[test]

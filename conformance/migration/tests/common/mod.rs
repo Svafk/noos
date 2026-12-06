@@ -50,6 +50,7 @@ const BUDGET_AT: u64 = 1_796_385_600_000;
 
 /// The exit statuses of `pas-node`.
 pub const DONE: i32 = 0;
+pub const FAILED: i32 = 1;
 pub const REFUSED: i32 = 2;
 pub const AUTHORITY: i32 = 4;
 pub const STOPPED: i32 = 5;
