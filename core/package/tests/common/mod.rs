@@ -151,13 +151,18 @@ impl Built {
 /// Signs the example journal up to `point`, adds a checkpoint that names
 /// `state_bytes` and, if `handover`, a lease transfer to the destination.
 pub fn build(point: Point, state_bytes: Vec<u8>, handover: bool) -> Built {
+    build_from(journal_entries(point), state_bytes, handover)
+}
+
+/// As [`build`], from the given entries of the example's journal.
+pub fn build_from(entries: Vec<Entry>, state_bytes: Vec<u8>, handover: bool) -> Built {
     let signer = source();
     let mut journal = Journal::create(VecStore::default(), genesis()).expect("empty");
     let mut scratch = vec![0u8; MAX_ENTRY_LEN];
     let mut out = vec![0u8; MAX_ENTRY_LEN];
     let mut digests: Vec<Digest> = Vec::new();
     let at = Timestamp(1_800_000_000_000);
-    for entry in journal_entries(point) {
+    for entry in entries {
         let owned;
         let body = match &entry {
             Entry::Message(message) => {
@@ -234,7 +239,8 @@ pub fn build(point: Point, state_bytes: Vec<u8>, handover: bool) -> Built {
     }
 }
 
-fn journal_entries(point: Point) -> Vec<Entry> {
+/// The entries of the example's journal up to `point`.
+pub fn journal_entries(point: Point) -> Vec<Entry> {
     let mut entries = journal(point);
     entries.truncate(point.as_of() as usize + 1);
     entries

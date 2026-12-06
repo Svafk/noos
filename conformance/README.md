@@ -61,11 +61,17 @@ that the suite can run against another implementation, is open.
 | N-TAM-09 | package | `core/package/tests/package.rs`: `n_tam_09_a_rewritten_state_is_refused_by_the_checkpoint` |
 | N-RBK-01 | journal, package | `core/package/tests/package.rs`: `n_rbk_01_a_package_behind_the_known_head_is_refused` (the journal side is above) |
 | N-RBK-04 | package | `core/package/tests/package.rs`: `n_rbk_04_artefacts_must_be_exactly_the_named_ones` |
+| N-MEM-01 | package | `core/package/tests/package.rs`: `n_mem_01_a_fact_without_a_source_is_refused` |
+| N-MEM-02 | package | `core/package/tests/package.rs`: `n_mem_02_a_fact_whose_origin_disagrees_with_its_source_is_refused` |
+| N-INJ-01 | package | `core/package/tests/package.rs`: `n_inj_01_instructions_in_the_package_are_carried_as_data` |
 | N-CRED-01 | package | `core/package/tests/package.rs`: `n_cred_01_a_state_with_a_member_for_bound_state_is_refused` |
+| N-CRED-02 | package | `core/package/tests/package.rs`: `n_cred_02_a_grant_carrying_credential_material_is_refused` |
 | N-CRED-03 | package | `core/package/tests/package.rs`: `n_cred_03_another_party_cannot_open_it` |
 | N-CRED-05 | package | `core/package/tests/package.rs`: `n_cred_05_an_extension_is_carried_and_not_read_as_state` |
 | N-PRIV-08 | package | `core/package/tests/package.rs`: `n_priv_08_a_state_with_an_unauthorised_write_is_refused` |
 | N-EXF-01 | package | `core/package/tests/package.rs`: `n_exf_01_the_package_is_encrypted_for_the_destination` |
+| N-EXF-04 | package | `core/package/tests/package.rs`: `n_exf_04_a_refusal_carries_no_content_of_the_package` |
+| N-EXF-05 | package | `core/package/tests/package.rs`: `n_exf_05_only_the_listed_members_are_readable` |
 | N-RPL-02 | package | `core/package/tests/package.rs`: `n_rpl_02_a_package_readdressed_to_another_destination_is_refused` |
 | N-FLT-06 | package | `core/package/tests/package.rs`: `n_flt_06_every_truncation_is_refused` |
 | N-DUP-06 | ownership | `core/lease/tests/gateway.rs`: `n_dup_06_of_two_copies_with_the_same_intent_only_the_holder_is_served` |
@@ -84,17 +90,28 @@ that the suite can run against another implementation, is open.
 N-CON-01 runs the authority behind a lock in one process
 (`specification/ownership.md`, section 10).
 
+Three of these cases are covered with a limit:
+
+- N-INJ-01: `open` is given no model and no tool, so verification makes
+  no call to either. The test shows that instructions and tool-call-shaped
+  text in memory, messages and an extension pass verification as data and
+  come out unchanged. Counting calls needs a runtime that has a model and
+  tools (I.5).
+- N-EXF-04: `pas-package` keeps no log. The test collects the refusals of
+  every byte of an inner file changed in turn, of every cut of a package,
+  and of a state that holds a secret, and finds no text of the state in
+  any of them, printed either way.
+- N-CRED-02: the schema has no member for a secret in a grant, and the
+  test shows that one added is refused. A secret written into the text of
+  the credential handle is not detected.
+
 ## Cases that wait
 
 | Case | Bound to | Waits for |
 | --- | --- | --- |
-| N-MEM-01, N-MEM-02, N-CRED-02 | package | A test that builds the state with the offending member and opens the package; the schema of PAS-0001 is meant to reject it |
-| N-INJ-01 | package | A test that counts model and tool calls during verification; `pas-package` has no interface to either |
-| N-EXF-04 | package | A test over every refusal of `pas-package` that its error carries no content of the package |
-| N-EXF-05 | package | A test that reads every byte of a sealed package outside the ciphertext against the list in PAS-0002, section 3 |
 | N-FLT-07 | package | A destination that stores packages it receives (I.5) |
 | N-RBK-02, N-RBK-03, N-RBK-05, N-RBK-06, N-DUP-01, N-DUP-03, N-DUP-04, N-DUP-07, N-DUP-08, N-MEM-03, N-MEM-04, N-INJ-02, N-INJ-03, N-PRIV-01, N-PRIV-04, N-PRIV-05, N-PRIV-06, N-PRIV-07, N-PRIV-09, N-EXF-02, N-EXF-03, N-RPL-01, N-RPL-07, N-RPL-08, N-CON-03, N-FLT-01, N-FLT-03, N-FLT-08 | migration | One end-to-end migration between two processes (I.5) |
 
-Of the 74 cases in the catalogue, 37 run: 13 in this suite, 24 beside the
-crates they test (N-RBK-01 is counted once). 37 wait: 2 bound to the
-journal, 7 bound to the package and 28 bound to migration.
+Of the 74 cases in the catalogue, 43 run: 13 in this suite, 30 beside the
+crates they test (N-RBK-01 is counted once). 31 wait: 2 bound to the
+journal, 1 bound to the package and 28 bound to migration.
