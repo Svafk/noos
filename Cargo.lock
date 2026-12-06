@@ -831,6 +831,7 @@ dependencies = [
  "ed25519-dalek",
  "pas-journal",
  "pas-model",
+ "pas-storage-stoolap",
 ]
 
 [[package]]

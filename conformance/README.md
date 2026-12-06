@@ -7,7 +7,7 @@ under a stale epoch.
 | Path | Content |
 | --- | --- |
 | [`catalog.md`](catalog.md) | The negative cases: precondition, attack or fault, expected rejection, and the part of PAS each case binds to. |
-| [`journal/`](journal/) (`pas-conformance-journal`) | The cases bound to the journal, run against `pas-journal`. |
+| [`journal/`](journal/) (`pas-conformance-journal`) | The cases bound to the journal, run against `pas-journal`; the two that need an engine on disk also against `pas-storage-stoolap`. |
 
 Each test is named after the case it implements (`n_tam_01_…` for
 N-TAM-01). Each case also has an accepting twin (`n_tam_01_twin`): the same
@@ -42,8 +42,14 @@ cargo test -p pas-conformance-journal
 | N-DUP-11 | intent under a new key with 128 intents open | Runs |
 | N-RPL-05 | entry of another agent's journal, written by the same key | Runs |
 | N-RPL-06 | entry payload signed under another context label | Runs |
-| N-RBK-07 | | Waits for a test against `pas-storage-stoolap` that restores an earlier version of the store |
-| N-FLT-09 | | Waits for a test that kills a process writing to `pas-storage-stoolap` mid-append |
+| N-RBK-07 | `tests/stoolap.rs`: a Stoolap store's directory replaced, after a restart, by a copy taken three rounds earlier; refused against the known head, valid on its own; an earlier position reconstructed from the entries | Runs |
+| N-FLT-09 | `tests/stoolap.rs`: a process appending to a Stoolap store killed with `SIGKILL` at eight moments; each store reopens to a valid prefix of what was written and takes the next entry at its head | Runs |
+
+N-RBK-07 reads the store only through the `Store` trait, which has no
+history query; that a runtime does not use the engine's history elsewhere is
+not something this suite can see. In N-FLT-09 the adapter writes an entry
+and the head in one transaction, so there is no moment between the two to
+kill at; the case kills at varied moments from outside the process.
 
 ## Cases bound to the package and to ownership
 
@@ -100,7 +106,10 @@ Three of these cases are covered with a limit:
 - N-EXF-04: `pas-package` keeps no log. The test collects the refusals of
   every byte of an inner file changed in turn, of every cut of a package,
   and of a state that holds a secret, and finds no text of the state in
-  any of them, printed either way.
+  any of them, printed either way. It looks for a fixed list of the
+  state's text; what keeps a refusal free of content is that its type has
+  no member that holds bytes of the package, and a member added later that
+  did would be caught only if it held text from that list.
 - N-CRED-02: the schema has no member for a secret in a grant, and the
   test shows that one added is refused. A secret written into the text of
   the credential handle is not detected.
@@ -112,6 +121,6 @@ Three of these cases are covered with a limit:
 | N-FLT-07 | package | A destination that stores packages it receives (I.5) |
 | N-RBK-02, N-RBK-03, N-RBK-05, N-RBK-06, N-DUP-01, N-DUP-03, N-DUP-04, N-DUP-07, N-DUP-08, N-MEM-03, N-MEM-04, N-INJ-02, N-INJ-03, N-PRIV-01, N-PRIV-04, N-PRIV-05, N-PRIV-06, N-PRIV-07, N-PRIV-09, N-EXF-02, N-EXF-03, N-RPL-01, N-RPL-07, N-RPL-08, N-CON-03, N-FLT-01, N-FLT-03, N-FLT-08 | migration | One end-to-end migration between two processes (I.5) |
 
-Of the 74 cases in the catalogue, 43 run: 13 in this suite, 30 beside the
-crates they test (N-RBK-01 is counted once). 31 wait: 2 bound to the
-journal, 1 bound to the package and 28 bound to migration.
+Of the 74 cases in the catalogue, 45 run: 15 in this suite, 30 beside the
+crates they test (N-RBK-01 is counted once). 29 wait: 1 bound to the
+package and 28 bound to migration.

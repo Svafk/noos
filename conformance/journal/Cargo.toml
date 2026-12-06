@@ -11,5 +11,9 @@ pas-journal = { path = "../../core/journal" }
 pas-model = { path = "../../core/model", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false }
 
+[dev-dependencies]
+# The storage adapter the cases about the store run against.
+pas-storage-stoolap = { path = "../../storage/stoolap" }
+
 [lints]
 workspace = true
