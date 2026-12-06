@@ -15,10 +15,11 @@
 //! - [`files`]: files written so that a crash leaves either the old content
 //!   or the new one.
 //!
-//! The binary `pas-node` wraps [`node`] in a command line. There is no
+//! The binary `pas-node` wraps [`node`] in the command line of [`cli`]. There is no
 //! model: the next step comes from `enterprise_procurement::next_action`,
 //! and what the model would say comes from the scenario's journal.
 
+pub mod cli;
 pub mod files;
 pub mod keys;
 pub mod node;

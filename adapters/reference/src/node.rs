@@ -760,14 +760,28 @@ impl<R: Read, W: Write> Node<R, W> {
     }
 }
 
+/// How a destination run ended without failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Received {
+    /// The plan ran to its end.
+    Finished,
+    /// Asked to, the destination stopped once the acceptance record was
+    /// journaled, before reporting it to the authority: the authority's head
+    /// is still the package's, so the package can be presented again to the
+    /// rules of step 9 (N-RPL-01, N-RBK-02).
+    StoppedAfterAcceptance,
+}
+
 /// The destination: steps 7 to 14 of PAS-0003 for the package file
-/// `package`, then the plan to its end.
+/// `package`, then the plan to its end. With `stop_after_acceptance`, it
+/// stops after step 11's entry, before the renewal that reports it.
 pub fn receive<R: Read, W: Write>(
     client: Client<R, W>,
     config: Config,
     keys: &Keys,
     package: &Path,
-) -> Result<(), Failure> {
+    stop_after_acceptance: bool,
+) -> Result<Received, Failure> {
     // Step 7: the bytes are kept before anything is done with them.
     fs::create_dir_all(&config.dir).map_err(fail("directory"))?;
     let bytes = fs::read(package).map_err(fail("package file"))?;
@@ -849,6 +863,9 @@ pub fn receive<R: Read, W: Write>(
     // Step 11: the acceptance record, reported with the next renewal.
     let seq = node.say(&scenario::acceptance(&package_id))?;
     scenario::on_entry(&mut node.state, seq);
+    if stop_after_acceptance {
+        return Ok(Received::StoppedAfterAcceptance);
+    }
     node.renew()?;
 
     // Step 12: a grant that does not carry over waits for a person.
@@ -861,5 +878,6 @@ pub fn receive<R: Read, W: Write>(
     }
 
     // Steps 13 and 14.
-    node.resume()
+    node.resume()?;
+    Ok(Received::Finished)
 }

@@ -804,6 +804,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pas-conformance-migration"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "enterprise-procurement",
+ "pas-conformance-testbed",
+ "pas-journal",
+ "pas-lease",
+ "pas-model",
+ "pas-package",
+ "pas-runtime-reference",
+ "pas-storage-stoolap",
+]
+
+[[package]]
 name = "pas-conformance-testbed"
 version = "0.0.0"
 dependencies = [

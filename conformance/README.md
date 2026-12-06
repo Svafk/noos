@@ -8,6 +8,7 @@ under a stale epoch.
 | --- | --- |
 | [`catalog.md`](catalog.md) | The negative cases: precondition, attack or fault, expected rejection, and the part of PAS each case binds to. |
 | [`journal/`](journal/) (`pas-conformance-journal`) | The cases bound to the journal, run against `pas-journal`; the two that need an engine on disk also against `pas-storage-stoolap`. |
+| [`migration/`](migration/) (`pas-conformance-migration`) | The cases bound to migration that one migration between two node processes reaches, run against the reference runtime's command line or, with `PAS_NODE` set, another program that speaks it. |
 | [`testbed/`](testbed/) (`pas-conformance-testbed`) | The world around the runtimes in a migration test: lease authority, fencing gateway, a fake ERP that makes each write once per key, the effect ledger, an approver and one clock, served to each node over its stdin and stdout. Its wire format is not part of PAS. |
 
 Each test is named after the case it implements (`n_tam_01_…` for
@@ -24,6 +25,7 @@ implementation's writer produce the same bytes.
 
 ```sh
 cargo test -p pas-conformance-journal
+cargo test -p pas-conformance-migration
 ```
 
 ## Cases bound to the journal
@@ -52,6 +54,40 @@ not something this suite can see. In N-FLT-09 the adapter writes an entry
 and the head in one transaction, so there is no moment between the two to
 kill at; the case kills at varied points from outside the process, set by
 the number of entries the writer reports, not by time.
+
+## Cases run by a migration between two processes
+
+`migration/tests/migration.rs` starts a source and a destination node as two
+processes, each with its own Stoolap directory, and serves both from the
+testbed. After every completed migration it checks: the ERP holds exactly
+one requisition and one audit record; the approval was asked of the approver
+once and granted by it; the authority's record is `Active` in epoch 2 with
+the destination as writer and instance; the source's submission under its
+old lease is refused by the gateway as stale and reaches no ERP; the
+destination's journal verifies from genesis to the authority's head, its
+first entry of epoch 2 is a message naming the package, and its final state
+passes the integrity rules and agrees with the journal.
+
+| Case | Test | State |
+| --- | --- | --- |
+| N-FLT-08 | `n_flt_08_migrates_before_approval`, `n_flt_08_migrates_while_approval_is_pending`, `n_flt_08_migrates_during_a_submission_that_never_reached_the_erp`, and N-DUP-01 for the third point; the approval is given only after the source has left | Runs, first series only |
+| N-DUP-01 | `n_dup_01_migrates_after_the_erp_committed_without_a_journaled_result`: the ERP made the submission and its answer was lost; the destination finds it by key | Runs |
+| N-RPL-01 | `n_rpl_01_a_package_accepted_before_is_refused`: the destination journals its acceptance and stops before reporting it, so the authority's head is still the package's; the same file again is refused as `Replayed` and the journal does not grow. The first presentation is the twin | Runs |
+| N-RBK-02 | `n_rbk_02_a_package_at_an_epoch_already_accepted_is_refused`: as N-RPL-01, then the same contents sealed again by the source with a new identifier, which `open` accepts against the authority's head, are refused as `NotNewer` | Runs |
+| N-FLT-07 | `n_flt_07_a_half_written_package_is_not_taken_and_a_full_one_is_taken_once`: half a package, with a third of one left as a temporary file in the destination's directory, is refused and leaves no journal and no acceptance; the complete file is then taken, and taken only once | Runs |
+| N-FLT-02 | `an_aborted_handover_leaves_the_source_writing_and_the_destination_stale`: the source aborts after writing the package; a renewal without the certified transfer is refused as `WrongEntry`, the one with it is taken (epoch 3, head past the transfer); the destination process refuses the package and its late `Activate` is refused as `StaleEpoch` | Runs, with the lease-side test below |
+
+Two of these are covered with a limit:
+
+- N-RBK-02: a valid package for this destination below the accepted epoch
+  cannot be made without a second migration back, so the case presents one
+  at the same epoch, which the rule (not greater than the highest accepted)
+  refuses in the same way.
+- N-RPL-01 and N-RBK-02 need the destination to stop between its acceptance
+  record and the renewal that reports it (`pas-node receive --stop-after
+  accept`). Once that renewal is taken, the authority's head has moved on
+  and any earlier package is refused by PAS-0002's known-head check before
+  the rules of PAS-0003 step 9 are reached.
 
 ## Cases bound to the package and to ownership
 
@@ -120,9 +156,11 @@ Three of these cases are covered with a limit:
 
 | Case | Bound to | Waits for |
 | --- | --- | --- |
-| N-FLT-07 | package | A destination that stores packages it receives (I.5) |
-| N-RBK-02, N-RBK-03, N-RBK-05, N-RBK-06, N-DUP-01, N-DUP-03, N-DUP-04, N-DUP-07, N-DUP-08, N-MEM-03, N-MEM-04, N-INJ-02, N-INJ-03, N-PRIV-01, N-PRIV-04, N-PRIV-05, N-PRIV-06, N-PRIV-07, N-PRIV-09, N-EXF-02, N-EXF-03, N-RPL-01, N-RPL-07, N-RPL-08, N-CON-03, N-FLT-01, N-FLT-03, N-FLT-08 | migration | One end-to-end migration between two processes (I.5) |
+| N-RBK-03, N-RBK-05, N-RBK-06, N-DUP-03, N-DUP-04, N-DUP-07, N-DUP-08, N-MEM-03, N-MEM-04, N-INJ-02, N-INJ-03, N-PRIV-01, N-PRIV-04, N-PRIV-05, N-PRIV-06, N-PRIV-07, N-PRIV-09, N-EXF-02, N-EXF-03, N-RPL-07, N-RPL-08, N-CON-03, N-FLT-01, N-FLT-03 | migration | The migration machinery is there (`migration/`, `adapters/reference`); each case needs its own setup: a process killed at a step, a scripted model, a policy (I.6b) |
 
-Of the 74 cases in the catalogue, 45 run: 15 in this suite, 30 beside the
-crates they test (N-RBK-01 is counted once). 29 wait: 1 bound to the
-package and 28 bound to migration.
+N-FLT-08's second series, the source killed right after the ERP commits,
+also waits for I.6b.
+
+Of the 74 cases in the catalogue, 50 run: 20 in this suite (15 bound to the
+journal, 5 to migration), 30 beside the crates they test (N-RBK-01 and
+N-FLT-02 are counted once). 24 wait, all bound to migration.
