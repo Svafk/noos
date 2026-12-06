@@ -69,6 +69,9 @@ pub struct Record {
     pub principal: [u8; KEY_LEN],
     /// Whether an instance holds the lease.
     pub state: State,
+    /// For a forked agent, the parent's known position when the fork was
+    /// registered: the parent's identifier and its last shared entry.
+    pub origin: Option<Position>,
 }
 
 impl Record {
@@ -201,7 +204,17 @@ pub enum Outcome {
         /// The length of the signed certificate in `out`.
         certificate: usize,
     },
+    /// A new agent was registered, forked from this one at `origin`: the
+    /// parent's known position. Its first writer may activate it in epoch
+    /// [`FORK_EPOCH`].
+    Forked {
+        /// The parent's head when the fork was registered.
+        origin: Position,
+    },
 }
+
+/// The first epoch of a forked agent.
+pub const FORK_EPOCH: u64 = 0;
 
 /// The lease authority for up to `AGENTS` agents.
 #[derive(Debug, Clone)]
@@ -259,6 +272,7 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
                 deadline,
                 source: None,
             },
+            origin: None,
         });
         Ok(())
     }
@@ -290,6 +304,7 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
             .find(|record| record.head.journal == request.journal)
             .ok_or(Refusal::UnknownAgent)?;
         let mut record = *slot;
+        let mut child = None;
 
         // A former holder learns that it was superseded, whatever key it
         // signs with. The epoch is not secret: every gateway reveals it too.
@@ -424,6 +439,37 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
                 };
                 Outcome::TakenOver { epoch, certificate }
             }
+
+            Operation::Fork {
+                instance,
+                agent,
+                writer,
+                principal,
+            } => {
+                holder(&record, &instance, request.at)?;
+                if agent == record.journal() || self.inspect(&agent).is_some() {
+                    return Err(Refusal::AlreadyRegistered);
+                }
+                if !self.records.iter().any(Option::is_none) {
+                    return Err(Refusal::Full);
+                }
+                if let State::Active { last_at, .. } = &mut record.state {
+                    *last_at = request.at;
+                }
+                let origin = record.head;
+                child = Some(Record {
+                    epoch: FORK_EPOCH,
+                    writer,
+                    head: Position::genesis(agent, writer, FORK_EPOCH),
+                    principal,
+                    state: State::Pending {
+                        deadline: later(now, self.handover),
+                        source: None,
+                    },
+                    origin: Some(origin),
+                });
+                Outcome::Forked { origin }
+            }
         };
 
         *self
@@ -432,6 +478,11 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
             .flatten()
             .find(|slot| slot.head.journal == request.journal)
             .ok_or(Refusal::UnknownAgent)? = record;
+        if let Some(child) = child
+            && let Some(slot) = self.records.iter_mut().find(|slot| slot.is_none())
+        {
+            *slot = Some(child);
+        }
         Ok(outcome)
     }
 

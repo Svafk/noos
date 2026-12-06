@@ -211,6 +211,17 @@ pub enum Operation<'a> {
         /// Until when an instance of the new writer may activate.
         deadline: Timestamp,
     },
+    /// The holder registers a new agent forked from this one (section 8).
+    Fork {
+        /// The holder's instance.
+        instance: Instance,
+        /// The identifier of the new agent.
+        agent: AgentId,
+        /// The first writer of the new agent.
+        writer: [u8; KEY_LEN],
+        /// The principal of the new agent.
+        principal: [u8; KEY_LEN],
+    },
 }
 
 impl Operation<'_> {
@@ -221,6 +232,7 @@ impl Operation<'_> {
             Operation::Activate { .. } => 2,
             Operation::Abort { .. } => 3,
             Operation::TakeOver { .. } => 4,
+            Operation::Fork { .. } => 5,
         }
     }
 }
@@ -283,6 +295,19 @@ impl<'a> Request<'a> {
                 e.bytes(&writer).map_err(full)?;
                 e.u64(deadline.0).map_err(full)?;
             }
+            Operation::Fork {
+                instance,
+                agent,
+                writer,
+                principal,
+            } => {
+                e.array(5).map_err(full)?;
+                e.u64(code).map_err(full)?;
+                e.bytes(&instance).map_err(full)?;
+                e.bytes(&agent.0).map_err(full)?;
+                e.bytes(&writer).map_err(full)?;
+                e.bytes(&principal).map_err(full)?;
+            }
         }
         Ok(e.len())
     }
@@ -343,6 +368,19 @@ impl<'a> Request<'a> {
                 let writer = *d.bytes_exact().map_err(Error::Encoding)?;
                 let deadline = Timestamp(d.u64().map_err(Error::Encoding)?);
                 Operation::TakeOver { writer, deadline }
+            }
+            5 => {
+                count(Ok(length), 5)?;
+                let instance = *d.bytes_exact().map_err(Error::Encoding)?;
+                let agent = AgentId(*d.bytes_exact().map_err(Error::Encoding)?);
+                let writer = *d.bytes_exact().map_err(Error::Encoding)?;
+                let principal = *d.bytes_exact().map_err(Error::Encoding)?;
+                Operation::Fork {
+                    instance,
+                    agent,
+                    writer,
+                    principal,
+                }
             }
             other => return Err(Error::UnknownOperation(other)),
         };

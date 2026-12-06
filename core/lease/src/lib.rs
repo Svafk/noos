@@ -11,7 +11,9 @@
 //!   continues after an abort or a takeover;
 //! - [`holder`]: when an instance that holds the lease may act;
 //! - [`gateway`]: the fencing check of a party that issues credentials or
-//!   performs effects for the agent.
+//!   performs effects for the agent;
+//! - `fork` (with the `alloc` feature): the check that a fork's grants are
+//!   narrowed or divided from its parent's.
 //!
 //! The journal side of a certified transfer is in `pas-journal`. In this
 //! version the authority is one process; it does not allocate and builds
@@ -19,7 +21,12 @@
 
 #![no_std]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 pub mod authority;
+#[cfg(feature = "alloc")]
+pub mod fork;
 pub mod gateway;
 pub mod holder;
 pub mod request;

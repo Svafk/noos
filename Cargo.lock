@@ -850,6 +850,7 @@ version = "0.0.0"
 dependencies = [
  "ed25519-dalek",
  "pas-journal",
+ "pas-lease",
  "pas-model",
 ]
 

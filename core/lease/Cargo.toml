@@ -6,12 +6,20 @@ edition.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The check that a fork's grants are attenuated from its parent's, which
+# reads the grants of the state model. The authority itself does not
+# allocate.
+alloc = ["pas-model/alloc"]
+
 [dependencies]
 pas-journal = { path = "../journal" }
 pas-model = { path = "../model", default-features = false }
 
 [dev-dependencies]
 ed25519-dalek = { version = "3.0.0", default-features = false }
+# The tests cover the fork check, which is behind the `alloc` feature.
+pas-lease = { path = ".", features = ["alloc"] }
 
 [lints]
 workspace = true

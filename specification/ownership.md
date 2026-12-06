@@ -88,7 +88,8 @@ operation = [0, instance, entry: bstr]          ; renew
           / [2, instance]                        ; activate
           / [3, instance]                        ; abort
           / [4, writer: key, deadline]           ; take over
-          / [5, instance, fork]                  ; fork (section 8)
+          / [5, instance, agent-id, writer: key, principal: key]
+                                                 ; fork (section 8)
 
 instance = bstr .size 16
 key      = bstr .size 32
@@ -323,32 +324,32 @@ agent identifier, a journal of its own that starts at its own genesis, and
 authority that is narrowed or divided from its parent's. A fork never
 continues the parent's journal and never acts under the parent's identity.
 
-**Fork** (`[5, instance, fork]`), signed by the parent's writer, in state
-`Active` with the same instance:
-
-```cddl
-fork = {
-  0 => agent-id,           ; the new agent
-  1 => key,                ; its first writer
-  2 => key,                ; its principal
-  3 => [* grant]           ; its grants, as in PAS-0001
-}
-```
-
-The authority refuses it if the new identifier is registered already, and
-otherwise registers the new agent in state `Pending` at epoch 0. Its fork
-origin (PAS-0001, section 4.1) is the parent's identifier and the parent's
-`head`.
+**Fork** (`[5, instance, agent-id, writer: key, principal: key]`), signed
+by the parent's writer, in state `Active` with the same instance: the new
+agent, its first writer and its principal. The authority refuses it if the
+new identifier is the parent's or is registered already, and otherwise
+registers the new agent in state `Pending` at epoch 0, with its own genesis
+position. Its fork origin (PAS-0001, section 4.1) is the parent's
+identifier and the parent's `head`. The parent's lease is not changed.
 
 Every grant of the fork MUST be attenuated from a grant of the parent,
-named by its `parent` field:
+named by its `parent` field, and the parent grant MUST NOT be revoked:
 
 - the capability is the same, and the tools are a subset of the parent
   grant's tools;
-- it expires no later than the parent grant;
+- if the parent grant expires, the fork's grant expires no later;
+- if the parent grant is bound to a device, so is the fork's grant;
 - if the parent grant has a limit, the fork's grant has a limit in the
   same unit, and the sum of the limits given to all forks from that parent
-  grant does not exceed it. The authority keeps that sum per parent grant.
+  grant does not exceed it.
+
+The check is made against the parent's grants as they are in the parent's
+verified state, by the party that keeps the sums of limits given to forks
+(in the reference implementation, `Shares` beside the authority). A fork
+whose grants fail it is refused as a whole and takes no share. In this
+version the fork request does not carry the grants, so the authority's
+registration and the grant check are two steps; binding them in one
+request is an open point (section 10).
 
 ## 9. Trust anchors
 
@@ -379,5 +380,9 @@ not package an earlier point of the journal.
 - A result of an attempt that a retry replaced cannot be recorded
   (`journal.md`, section 5.4). Where such a late result is kept, which
   matters for compensable effects, is left to the migration protocol.
+- The fork request registers the identity; the check of the fork's grants
+  is a separate step against the parent's verified state. Carrying the
+  fork's grants, or their digest, in the request would let the authority
+  refuse the registration itself.
 - `T`, `M` and the renewal interval are deployment choices; this document
   gives no defaults beyond the example of section 6.4.
