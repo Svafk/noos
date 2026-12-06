@@ -257,6 +257,19 @@ fn certified() -> Vec<(&'static str, Vec<u8>)> {
     let bytes = seal(&entry_at(&position, 5, Body::Message(CONTENT)), &a);
     push("message-after-takeover", bytes, &mut position);
 
+    // A takeover that certifies the same writer again, in a later epoch.
+    let again = certificate(
+        &certificate_at(&position, &a, 6, Reason::Takeover),
+        &authority(),
+    );
+    let body = Body::CertifiedTransfer {
+        to: Signer::public_key(&a),
+        epoch: 6,
+        certificate: &again,
+    };
+    let bytes = seal(&entry_at(&position, 6, body), &a);
+    push("takeover-by-the-same-writer", bytes, &mut position);
+
     vectors
 }
 
@@ -822,9 +835,9 @@ fn the_certified_continuation_is_reproduced_and_verifies() {
     // The handover is signed in epoch 2; the abort and the takeover are
     // signed by the writers they certify, in the epochs they move to. Epoch
     // 3, to which the handover moved, is never written in.
-    assert_eq!(writers, [(b, 2), (b, 4), (b, 4), (a, 5), (a, 5)]);
-    assert_eq!(position.seq, 14);
-    assert_eq!((position.writer, position.epoch), (a, 5));
+    assert_eq!(writers, [(b, 2), (b, 4), (b, 4), (a, 5), (a, 5), (a, 6)]);
+    assert_eq!(position.seq, 15);
+    assert_eq!((position.writer, position.epoch), (a, 6));
 
     // Without the authority key, the abort is not accepted.
     let mut position = position_after(9);

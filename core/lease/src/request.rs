@@ -160,6 +160,75 @@ impl PartialEq for Grants<'_> {
     }
 }
 
+/// Signed journal entries, in order: those the holder appended since the
+/// authority's head.
+#[derive(Debug, Clone, Copy)]
+pub enum Entries<'a> {
+    /// The entries, to be encoded.
+    List(&'a [&'a [u8]]),
+    /// The entries as they were decoded: a checked CBOR array of byte
+    /// strings.
+    Encoded(&'a [u8]),
+}
+
+impl<'a> Entries<'a> {
+    /// The signed entries, in order.
+    pub fn iter(&self) -> impl Iterator<Item = &'a [u8]> + 'a {
+        let (list, encoded) = match *self {
+            Entries::List(list) => (list, None),
+            Entries::Encoded(bytes) => (&[][..], Some(bytes)),
+        };
+        let mut decoder = encoded.map(|bytes| {
+            let mut d = Decoder::new(bytes);
+            // Checked when the request was decoded.
+            let count = d.array().unwrap_or(0);
+            (d, count)
+        });
+        let mut list = list.iter().copied();
+        core::iter::from_fn(move || match &mut decoder {
+            None => list.next(),
+            Some((_, 0)) => None,
+            Some((d, count)) => {
+                *count -= 1;
+                d.bytes().ok()
+            }
+        })
+    }
+
+    /// The last entry, if any.
+    pub fn last(&self) -> Option<&'a [u8]> {
+        self.iter().last()
+    }
+
+    fn write(&self, e: &mut Encoder<'_>) -> Result<(), Error> {
+        match *self {
+            Entries::Encoded(bytes) => e.raw(bytes).map_err(full),
+            Entries::List(list) => {
+                e.array(list.len() as u64).map_err(full)?;
+                for entry in list {
+                    e.bytes(entry).map_err(full)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn read(d: &mut Decoder<'a>) -> Result<Self, Error> {
+        let encoded = d.skip().map_err(Error::Encoding)?;
+        let mut check = Decoder::new(encoded);
+        for _ in 0..check.array().map_err(Error::Encoding)? {
+            check.bytes().map_err(Error::Encoding)?;
+        }
+        Ok(Entries::Encoded(encoded))
+    }
+}
+
+impl PartialEq for Entries<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
 fn read_grant(d: &mut Decoder<'_>) -> Result<(u32, Disposition), Error> {
     if d.array().map_err(Error::Encoding)? != 2 {
         return Err(Error::Fields);
@@ -174,21 +243,23 @@ fn read_grant(d: &mut Decoder<'_>) -> Result<(u32, Disposition), Error> {
 /// An operation on the lease record.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Operation<'a> {
-    /// The holder reports its last journal entry and extends its lease
-    /// (section 4.1).
+    /// The holder reports the entries it appended since the authority's
+    /// head and extends its lease (section 4.1).
     Renew {
         /// The holder's instance.
         instance: Instance,
-        /// The last journal entry the holder appended, as signed.
-        entry: &'a [u8],
+        /// The entries since the authority's head, as signed; possibly
+        /// none.
+        entries: Entries<'a>,
     },
     /// The holder has fenced itself with a lease transfer and hands the
     /// lease over (section 4.2).
     BeginHandover {
         /// The holder's instance.
         instance: Instance,
-        /// The lease transfer, as signed.
-        entry: &'a [u8],
+        /// The entries since the authority's head, as signed, ending with
+        /// the lease transfer.
+        entries: Entries<'a>,
         /// The account of every grant of the state.
         grants: Grants<'a>,
     },
@@ -267,21 +338,21 @@ impl<'a> Request<'a> {
         e.u64(4).map_err(full)?;
         let code = self.operation.code();
         match self.operation {
-            Operation::Renew { instance, entry } => {
+            Operation::Renew { instance, entries } => {
                 e.array(3).map_err(full)?;
                 e.u64(code).map_err(full)?;
                 e.bytes(&instance).map_err(full)?;
-                e.bytes(entry).map_err(full)?;
+                entries.write(&mut e)?;
             }
             Operation::BeginHandover {
                 instance,
-                entry,
+                entries,
                 grants,
             } => {
                 e.array(4).map_err(full)?;
                 e.u64(code).map_err(full)?;
                 e.bytes(&instance).map_err(full)?;
-                e.bytes(entry).map_err(full)?;
+                entries.write(&mut e)?;
                 grants.write(&mut e)?;
             }
             Operation::Activate { instance } | Operation::Abort { instance } => {
@@ -336,13 +407,13 @@ impl<'a> Request<'a> {
             0 => {
                 count(Ok(length), 3)?;
                 let instance = *d.bytes_exact().map_err(Error::Encoding)?;
-                let entry = d.bytes().map_err(Error::Encoding)?;
-                Operation::Renew { instance, entry }
+                let entries = Entries::read(&mut d)?;
+                Operation::Renew { instance, entries }
             }
             1 => {
                 count(Ok(length), 4)?;
                 let instance = *d.bytes_exact().map_err(Error::Encoding)?;
-                let entry = d.bytes().map_err(Error::Encoding)?;
+                let entries = Entries::read(&mut d)?;
                 let grants = d.skip().map_err(Error::Encoding)?;
                 let mut check = Decoder::new(grants);
                 for _ in 0..check.array().map_err(Error::Encoding)? {
@@ -350,7 +421,7 @@ impl<'a> Request<'a> {
                 }
                 Operation::BeginHandover {
                     instance,
-                    entry,
+                    entries,
                     grants: Grants::Encoded(grants),
                 }
             }

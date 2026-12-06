@@ -83,8 +83,8 @@ request = {
   4 => operation
 }
 
-operation = [0, instance, entry: bstr]          ; renew
-          / [1, instance, entry: bstr, grants]   ; begin handover
+operation = [0, instance, entries]              ; renew
+          / [1, instance, entries, grants]       ; begin handover
           / [2, instance]                        ; activate
           / [3, instance]                        ; abort
           / [4, writer: key, deadline]           ; take over
@@ -92,6 +92,7 @@ operation = [0, instance, entry: bstr]          ; renew
                                                  ; fork (section 8)
 
 instance = bstr .size 16
+entries  = [* bstr]        ; signed journal entries since the head, in order
 key      = bstr .size 32
 deadline = uint
 grants   = [* [grant-id: uint, disposition: 0 / 1 / 2 / 3]]
@@ -136,24 +137,34 @@ A runtime MUST be activated before it makes any model call, tool call or
 credential request for the agent, and before it appends to the journal. It
 MUST stop on refusal.
 
-**Renew** (`[0, instance, entry]`), signed by the `writer`, in state
-`Active` with the same `instance`: `entry` is the last journal entry the
-holder has appended, signed by the `writer` in the record's `epoch`. It is
-not a handover, which is reported by section 4.2; it may be the certified
-transfer by which the holder itself continues the journal. If its `seq` is
-greater than that of `head`, or equal with the same hash, `head` becomes
-that entry and `expires` becomes `now + T`. Otherwise the renewal is
-refused. The authority does not see the entries between its head and
-`entry`; it relies on the signature of the writer, the only party that can
-append in its epoch.
+**Renew** (`[0, instance, entries]`), signed by the `writer`, in state
+`Active` with the same `instance`: `entries` are the journal entries the
+holder has appended since `head`, in order, possibly none. The authority
+accepts them one after another from `head` by the rules of `journal.md`
+section 5.2, with its own key as the authority key, so each must link to
+the one before and be signed by the writer of its epoch or certified by
+the authority. Every entry MUST be of the record's `epoch`, none may be a
+handover (section 4.2 reports those), and after them the head MUST be at
+the record's `writer` and `epoch`: after an abort or a takeover the holder
+reports its certified transfer first. If all of this holds, `head` becomes
+the position after the last entry and `expires` becomes `now + T`;
+otherwise the renewal is refused and `head` does not move. The head
+therefore never names an entry that no journal holds.
+
+A renewal is accepted while no takeover has happened, also after
+`expires`: until then nobody else can hold the lease, and the holder,
+which stopped acting at `T − M` (section 6.1), may resume once the renewal
+is accepted.
 
 The authority learns of the journal only through renewals and handovers.
 Entries appended after the last accepted renewal are known only to the
-holder (section 6.4).
+holder (section 6.4). The authority checks the entries it is sent and
+keeps only the position they reach; it does not store them.
 
 **Renew before a risky effect.** Before it calls a tool whose effect class
-is compensable or at most once, the holder MUST renew with the intent of
-that call as `entry`, and MUST NOT make the call unless the renewal is
+is compensable or at most once, the holder MUST renew with the entries up
+to and including the intent of that call, and MUST NOT make the call
+unless the renewal is
 accepted. The authority's head therefore always includes every intent of a
 risky effect that was attempted.
 
@@ -166,17 +177,20 @@ the destination verifies the package, then activates.
 1. **Fence.** The holder appends a lease transfer entry naming `K'` and the
    epoch `E + 1`, where `E` is the current epoch. From this entry on, the
    journal accepts nothing signed by the source (`journal.md`, section 5.2).
-2. **Begin handover** (`[1, instance, entry, grants]`), signed by the
-   `writer`, in state `Active` with the same `instance`: `entry` is that
-   lease transfer. The record becomes `epoch: E + 1`, `writer: K'`, `head`:
+2. **Begin handover** (`[1, instance, entries, grants]`), signed by the
+   `writer`, in state `Active` with the same `instance`: `entries` are the
+   entries since `head`, accepted as for a renewal, and the last of them
+   is that lease transfer. The record becomes `epoch: E + 1`, `writer: K'`,
+   `head`:
    the transfer, `state: Pending { deadline, source }` with the source's
    writer key and instance, and `deadline` is `now` plus the authority's
    handover window. The transfer MUST move to exactly `E + 1`. `grants`
    accounts for every
    grant of the state: whether it is carried unchanged, narrowed, ended at
    the handover, or newly established at the destination. Moving the state
-   does not by itself move authority; the account makes what moves
-   checkable.
+   does not by itself move authority; the account states what moves. In
+   this version the authority checks only its form; comparing it with the
+   grants of the state is left to the destination (section 10).
 3. **Activate.** The destination, after it has verified the package against
    the authority's known position, activates as in section 4.1.
 
@@ -197,6 +211,11 @@ A destination that activates after an abort is refused: the record's epoch
 is no longer the one it expects. The source MUST NOT resume after it has
 fenced itself unless its abort was accepted; a destination that verified
 the package and then failed does not give the lease back by failing.
+
+An abort is accepted also after the handover's `deadline`, as long as no
+destination has activated and no takeover has happened: whichever of
+abort, activation and takeover the authority accepts first decides, and the
+others are then refused because the state or the epoch has changed.
 
 ## 5. Certificates
 
@@ -293,7 +312,8 @@ credential-request = {
   2 => uint,               ; epoch: the fencing token
   3 => instance,
   4 => idempotency-key,    ; the effect the credential is for
-  5 => bstr .size 16       ; nonce, random
+  5 => bstr .size 16,      ; nonce, random
+  6 => bstr .size 16       ; the gateway the request is for
 }
 ```
 
@@ -301,6 +321,8 @@ It is a signed object under the context label `pas.lease.credential.v0`,
 signed by the writer of the epoch. A gateway MUST refuse the request
 unless all of the following hold:
 
+0. The request names this gateway, so that a request one gateway admitted
+   cannot be presented to another, which has not seen its nonce.
 1. The epoch is not lower than the highest epoch the gateway has seen for
    the agent.
 2. The authority's record for the agent is `Active` and not expired, with
@@ -311,7 +333,10 @@ unless all of the following hold:
 
 The gateway reads the authority's record when it checks a request. Rule 1
 holds across restarts of the authority's view only if the gateway keeps the
-highest epoch it has seen.
+highest epoch it has seen. Rule 2 compares the gateway's clock with the
+authority's `expires`; the difference between the two clocks MUST stay
+within the margin `M` of section 6.1, or a gateway could serve a holder
+after the authority has let another take over.
 
 Holding the state, the journal or a copy of the holder's storage confers no
 authority: without an activation by the authority, a copy is refused by
@@ -340,8 +365,15 @@ named by its `parent` field, and the parent grant MUST NOT be revoked:
 - if the parent grant expires, the fork's grant expires no later;
 - if the parent grant is bound to a device, so is the fork's grant;
 - if the parent grant has a limit, the fork's grant has a limit in the
-  same unit, and the sum of the limits given to all forks from that parent
-  grant does not exceed it.
+  same unit, and what the parent has spent under the grant, together with
+  the limits given to all forks from it, does not exceed it.
+
+The limit is divided, not copied: what a fork is given is no longer the
+parent's. After a fork, the parent may spend under the grant only its
+limit less the limits given to its forks, and a party that checks the
+parent's spending against the grant (a gateway, or the parent's own budget)
+MUST use that remainder. Parent and forks together never spend more than
+the parent's limit.
 
 The check is made against the parent's grants as they are in the parent's
 verified state, by the party that keeps the sums of limits given to forks
@@ -384,5 +416,16 @@ not package an earlier point of the journal.
   is a separate step against the parent's verified state. Carrying the
   fork's grants, or their digest, in the request would let the authority
   refuse the registration itself.
+- The authority checks the entries it is sent but does not store them. A
+  new holder after a takeover needs the journal up to the authority's head,
+  which it can get only from a copy that has it: a replica, or the former
+  holder's storage. Keeping the entries at the authority, so that a
+  takeover can always be completed, is for the distributed authority.
+- The account of grants in a handover is checked only for its form; the
+  authority does not keep it or compare it with the state.
+- A gateway that keeps nonces per epoch refuses every request of a holder
+  that has used up its capacity until the epoch changes. A real gateway
+  would bound the nonces it keeps by time: a timestamp in the request,
+  requests outside a window refused, the nonces inside it remembered.
 - `T`, `M` and the renewal interval are deployment choices; this document
   gives no defaults beyond the example of section 6.4.

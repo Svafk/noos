@@ -179,35 +179,42 @@ fn n_priv_02_a_fork_cannot_widen_its_authority() {
         (orphan, Widening::NoParent(GrantId(15))),
         (narrowed(16, 100_001), Widening::Limit(GrantId(16))),
     ] {
-        assert_eq!(shares.attenuate(&AGENT, &parents, &[grant]), Err(expected));
+        assert_eq!(
+            shares.attenuate(&AGENT, &parents, &[], &[grant]),
+            Err(expected)
+        );
     }
     assert_eq!(
-        shares.attenuate(&AGENT, &[revoked_parent], &[narrowed(17, 10)]),
+        shares.attenuate(&AGENT, &[revoked_parent], &[], &[narrowed(17, 10)]),
         Err(Widening::Revoked(GrantId(17)))
     );
 
     let mut device = parent_grant();
     device.binding = Binding::Device;
     assert_eq!(
-        shares.attenuate(&AGENT, &[device], &[narrowed(18, 10)]),
+        shares.attenuate(&AGENT, &[device], &[], &[narrowed(18, 10)]),
         Err(Widening::Binding(GrantId(18)))
     );
     assert_eq!(shares, Shares::new());
 }
 
 /// N-PRIV-02, division: the limits given to all forks from one parent grant
-/// add up to at most the parent's. A fork whose grants together exceed
-/// what is left is refused as a whole.
+/// add up to at most the parent's, and what a fork takes is no longer the
+/// parent's. A fork whose grants together exceed what is left is refused
+/// as a whole.
 #[test]
 fn n_priv_02_divided_limits_do_not_exceed_the_parent() {
-    let parents = [parent_grant()];
+    let parent = parent_grant();
+    let parents = [parent.clone()];
     let mut shares = Shares::new();
+    assert_eq!(shares.left(&AGENT, &parent), Some(100_000));
 
     // Twin: two forks divide the limit, 60 000 and 40 000.
     shares
-        .attenuate(&AGENT, &parents, &[narrowed(10, 60_000)])
+        .attenuate(&AGENT, &parents, &[], &[narrowed(10, 60_000)])
         .unwrap();
     assert_eq!(shares.given(&AGENT, GrantId(1)), 60_000);
+    assert_eq!(shares.left(&AGENT, &parent), Some(40_000));
 
     // A third fork asks for two grants of 30 000 each: the second exceeds
     // what is left, and neither is recorded.
@@ -215,6 +222,7 @@ fn n_priv_02_divided_limits_do_not_exceed_the_parent() {
         shares.attenuate(
             &AGENT,
             &parents,
+            &[],
             &[narrowed(20, 30_000), narrowed(21, 30_000)]
         ),
         Err(Widening::Limit(GrantId(21)))
@@ -222,11 +230,31 @@ fn n_priv_02_divided_limits_do_not_exceed_the_parent() {
     assert_eq!(shares.given(&AGENT, GrantId(1)), 60_000);
 
     shares
-        .attenuate(&AGENT, &parents, &[narrowed(30, 40_000)])
+        .attenuate(&AGENT, &parents, &[], &[narrowed(30, 40_000)])
         .unwrap();
     assert_eq!(shares.given(&AGENT, GrantId(1)), 100_000);
+    assert_eq!(shares.left(&AGENT, &parent), Some(0));
     assert_eq!(
-        shares.attenuate(&AGENT, &parents, &[narrowed(40, 1)]),
+        shares.attenuate(&AGENT, &parents, &[], &[narrowed(40, 1)]),
         Err(Widening::Limit(GrantId(40)))
     );
+}
+
+/// N-PRIV-02, division: a fork cannot take what the parent has already
+/// spent. Parent and forks together stay within the parent's limit.
+#[test]
+fn n_priv_02_a_fork_cannot_take_what_the_parent_spent() {
+    let parents = [parent_grant()];
+    let spent = [(GrantId(1), 30_000)];
+    let mut shares = Shares::new();
+
+    assert_eq!(
+        shares.attenuate(&AGENT, &parents, &spent, &[narrowed(10, 70_001)]),
+        Err(Widening::Limit(GrantId(10)))
+    );
+    shares
+        .attenuate(&AGENT, &parents, &spent, &[narrowed(11, 70_000)])
+        .unwrap();
+    // The parent keeps 30 000, which it has spent; nothing more.
+    assert_eq!(shares.left(&AGENT, &parents[0]), Some(30_000));
 }

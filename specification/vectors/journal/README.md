@@ -44,7 +44,7 @@ reproducible.
 
 ## `certified.txt`
 
-Five entries that continue `valid.txt` (from `seq` 9) with certified
+Six entries that continue `valid.txt` (from `seq` 9) with certified
 transfers ([`ownership.md`](../../ownership.md)):
 
 1. `handover`: the second writer hands the journal to the first in epoch 3;
@@ -53,7 +53,9 @@ transfers ([`ownership.md`](../../ownership.md)):
 3. a message by the second writer in epoch 4;
 4. `takeover`: the first writer continues in epoch 5 with a certificate of
    takeover;
-5. a message by the first writer in epoch 5.
+5. a message by the first writer in epoch 5;
+6. `takeover-by-the-same-writer`: a certificate of takeover that names the
+   first writer again, which continues in epoch 6.
 
 The certificates are signed by the lease authority and are carried inside
 the entries. An implementation passes if it accepts these entries after

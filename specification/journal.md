@@ -316,8 +316,12 @@ hold. A verifier MUST check all of them and reject the entry otherwise.
 A certified transfer is accepted by other rules, because it is signed by
 the next writer and written in the next epoch. A signed object whose
 payload is an entry (section 4) of kind lease transfer with a certificate
-is a certified transfer. It continues the journal if all of the following
-hold, and is rejected otherwise:
+is a certified transfer, whoever signed it; a lease transfer without a
+certificate is accepted only by the rules above. The writer a certificate
+names may be the current writer: the authority may certify the same key
+again, for example after a takeover by another instance that holds it; the
+epoch still advances. A certified transfer continues the journal if all of
+the following hold, and is rejected otherwise:
 
 1. The signed bytes are at most 65536 bytes long.
 2. The position has an `authority`.
@@ -449,13 +453,13 @@ and an implementation MUST NOT accept it in place of the signed bytes.
   the reference implementation the table takes about 7 KB. Verifying the
   worst journal the bound allows took about 23 µs per entry, linear in the
   length of the journal (release build, one run on one machine, Apple M4;
-  the measurement is `core/journal/tests/scale.rs`).
+  the measurement is `core/journal/tests/scale.rs`). Before the bound, a
+  journal of 4000 entries with 2000 intents open at once took 2.1 s to
+  verify, growing with the square of its length.
 - A certified transfer that does not follow a handover cuts off whatever
   the previous writer appended after the entry it follows. That this can
   only lose what [`ownership.md`](ownership.md) section 6.4 allows depends
-  on the authority, not on the journal. Before the bound, a
-  journal of 4000 entries with 2000 intents open at once took 2.1 s to
-  verify, growing with the square of its length.
+  on the authority, not on the journal.
 - The test vectors cover single entries. Journals that are invalid as a
   whole (a result without its intent, a second result) are covered by the
   tests of the reference implementation and are not published as vectors

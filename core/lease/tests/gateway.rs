@@ -9,12 +9,15 @@ use ed25519_dalek::SigningKey;
 use pas_journal::envelope::Signer;
 use pas_journal::journal::Journal;
 use pas_lease::authority::{Outcome, Refusal};
-use pas_lease::gateway::{CredentialRequest, Denial, Gateway};
+use pas_lease::gateway::{CredentialRequest, Denial, Gateway, GatewayId};
 use pas_lease::holder::Holder;
 use pas_lease::request::{Instance, Operation};
 use pas_model::{IdempotencyKey, Timestamp};
 
 type Fence = Gateway<4, 64>;
+
+/// The gateway the requests are for.
+const GATEWAY: GatewayId = [0x6a; 16];
 
 /// The effect both copies want to make: submitting the requisition.
 const SUBMIT: IdempotencyKey = IdempotencyKey([0x5b; 16]);
@@ -32,6 +35,7 @@ fn credential(
         instance,
         key,
         nonce: [nonce; 16],
+        gateway: GATEWAY,
     };
     let mut out = [0u8; 256];
     let length = request.seal(signer, &mut out).unwrap();
@@ -60,7 +64,7 @@ fn moved() -> (Lease, Journal<VecStore>) {
 #[test]
 fn n_rpl_04_a_stale_or_replayed_request_is_refused() {
     let (authority, _) = moved();
-    let mut gateway = Fence::new();
+    let mut gateway = Fence::new(GATEWAY);
 
     let stale = credential(&source_key(), 1, SOURCE, SUBMIT, 1);
     assert_eq!(
@@ -77,11 +81,26 @@ fn n_rpl_04_a_stale_or_replayed_request_is_refused() {
     assert_eq!(gateway.highest(&AGENT), Some(2));
 }
 
+/// N-RPL-04, across gateways: a request admitted by one gateway is refused
+/// by another, whose nonces it has not seen.
+#[test]
+fn n_rpl_04_a_request_for_one_gateway_is_refused_by_another() {
+    let (authority, _) = moved();
+    let mut first = Fence::new(GATEWAY);
+    let mut second = Fence::new([0x6b; 16]);
+    let bytes = credential(&destination_key(), 2, DESTINATION, SUBMIT, 1);
+    admit(&mut first, &authority, &bytes, 5_000).unwrap();
+    assert_eq!(
+        admit(&mut second, &authority, &bytes, 5_000),
+        Err(Denial::OtherGateway)
+    );
+}
+
 /// N-RPL-04, twin: a fresh request of the current epoch is admitted.
 #[test]
 fn n_rpl_04_twin_a_fresh_request_of_the_current_epoch_is_admitted() {
     let (authority, _) = moved();
-    let mut gateway = Fence::new();
+    let mut gateway = Fence::new(GATEWAY);
     for nonce in 1..=3 {
         let fresh = credential(&destination_key(), 2, DESTINATION, SUBMIT, nonce);
         admit(&mut gateway, &authority, &fresh, 5_000).unwrap();
@@ -94,7 +113,7 @@ fn n_rpl_04_twin_a_fresh_request_of_the_current_epoch_is_admitted() {
 #[test]
 fn n_dup_06_of_two_copies_with_the_same_intent_only_the_holder_is_served() {
     let (authority, _) = moved();
-    let mut gateway = Fence::new();
+    let mut gateway = Fence::new(GATEWAY);
     let mut erp = Vec::new();
 
     for (signer, epoch, instance, nonce) in [
@@ -117,7 +136,7 @@ fn n_dup_06_of_two_copies_with_the_same_intent_only_the_holder_is_served() {
 fn n_cred_04_holding_the_state_confers_no_authority() {
     let (mut authority, mut journal) = running();
     hand_over(&mut authority, &mut journal);
-    let mut gateway = Fence::new();
+    let mut gateway = Fence::new(GATEWAY);
 
     let before = credential(&destination_key(), 2, DESTINATION, SUBMIT, 1);
     assert_eq!(
@@ -137,7 +156,7 @@ fn n_cred_04_holding_the_state_confers_no_authority() {
 #[test]
 fn n_cred_06_a_copied_store_has_no_lease() {
     let (authority, journal) = running();
-    let mut gateway = Fence::new();
+    let mut gateway = Fence::new(GATEWAY);
 
     // The copy holds the same journal and the same signing key.
     let copy = journal.store().clone();
@@ -158,7 +177,7 @@ fn n_cred_06_a_copied_store_has_no_lease() {
 #[test]
 fn a_request_not_signed_by_the_writer_is_refused() {
     let (authority, _) = running();
-    let mut gateway = Fence::new();
+    let mut gateway = Fence::new(GATEWAY);
     let forged = credential(&destination_key(), 1, SOURCE, SUBMIT, 1);
     assert!(matches!(
         admit(&mut gateway, &authority, &forged, 3_000),
@@ -179,7 +198,7 @@ fn n_flt_04_a_partitioned_source_fails_closed_and_is_taken_over() {
     let mut holder = Holder::activated(AGENT, 1, SOURCE, TERM, MARGIN, Timestamp(1_000));
     holder.renewed(Timestamp(2_000));
     let expires = 2_000 + TERM;
-    let mut gateway = Fence::new();
+    let mut gateway = Fence::new(GATEWAY);
 
     // Twin: before T − M the source may act, and the gateway admits it.
     assert!(holder.may_act(Timestamp(expires - MARGIN - 1)));
@@ -237,7 +256,7 @@ fn n_flt_05_after_a_takeover_the_former_holder_is_refused_as_stale() {
     );
     certified(&mut authority, &takeover, expires);
     activate(&mut authority, &new_writer, 2, DESTINATION, expires + 1);
-    let mut gateway = Fence::new();
+    let mut gateway = Fence::new(GATEWAY);
 
     let served = credential(&new_writer, 2, DESTINATION, SUBMIT, 1);
     admit(&mut gateway, &authority, &served, expires + 2).unwrap();
@@ -251,7 +270,14 @@ fn n_flt_05_after_a_takeover_the_former_holder_is_refused_as_stale() {
     }
     let last = journal.store().0[1].clone();
     assert_eq!(
-        renew(&mut authority, &source_key(), 1, SOURCE, &last, expires + 3),
+        renew(
+            &mut authority,
+            &source_key(),
+            1,
+            SOURCE,
+            &[&last],
+            expires + 3
+        ),
         Err(Refusal::StaleEpoch { current: 2 })
     );
 }
@@ -261,7 +287,7 @@ fn n_flt_05_after_a_takeover_the_former_holder_is_refused_as_stale() {
 #[test]
 fn a_full_gateway_refuses() {
     let (authority, _) = running();
-    let mut gateway = Gateway::<4, 2>::new();
+    let mut gateway = Gateway::<4, 2>::new(GATEWAY);
     for nonce in 1..=2 {
         let bytes = credential(&source_key(), 1, SOURCE, SUBMIT, nonce);
         gateway

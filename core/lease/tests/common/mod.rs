@@ -10,7 +10,7 @@ use pas_journal::envelope::Signer;
 use pas_journal::journal::Journal;
 use pas_journal::store::{Index, Store};
 use pas_lease::authority::{Authority, MAX_CERTIFICATE_LEN, Outcome, Refusal};
-use pas_lease::request::{Disposition, Grants, Instance, Operation, Request};
+use pas_lease::request::{Disposition, Entries, Grants, Instance, Operation, Request};
 use pas_model::{AgentId, Timestamp};
 
 pub const AGENT: AgentId = AgentId([0xa9; 32]);
@@ -147,10 +147,11 @@ pub fn renew(
     signer: &SigningKey,
     epoch: u64,
     instance: Instance,
-    entry: &[u8],
+    entries: &[&[u8]],
     now: u64,
 ) -> Result<Outcome, Refusal> {
-    let bytes = request(signer, epoch, now, Operation::Renew { instance, entry });
+    let entries = Entries::List(entries);
+    let bytes = request(signer, epoch, now, Operation::Renew { instance, entries });
     submit(authority, &bytes, now)
 }
 
@@ -160,9 +161,17 @@ pub fn running() -> (Lease, Journal<VecStore>) {
     let mut authority = authority();
     activate(&mut authority, &source_key(), 1, SOURCE, 1_000);
     let mut journal = Journal::create(VecStore::default(), genesis()).unwrap();
-    append(&mut journal, &source_key(), Body::Message(CONTENT));
+    let first = append(&mut journal, &source_key(), Body::Message(CONTENT));
     let last = append(&mut journal, &source_key(), Body::Message(CONTENT));
-    renew(&mut authority, &source_key(), 1, SOURCE, &last, 2_000).unwrap();
+    renew(
+        &mut authority,
+        &source_key(),
+        1,
+        SOURCE,
+        &[&first, &last],
+        2_000,
+    )
+    .unwrap();
     (authority, journal)
 }
 
@@ -185,7 +194,7 @@ pub fn hand_over(authority: &mut Lease, journal: &mut Journal<VecStore>) -> Vec<
         3_000,
         Operation::BeginHandover {
             instance: SOURCE,
-            entry: &transfer,
+            entries: Entries::List(&[&transfer]),
             grants: Grants::List(GRANTS),
         },
     );

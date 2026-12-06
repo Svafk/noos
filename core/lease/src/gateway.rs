@@ -77,14 +77,20 @@ pub struct CredentialRequest {
     pub key: IdempotencyKey,
     /// Random, so that the request cannot be presented twice.
     pub nonce: [u8; 16],
+    /// The gateway the request is for, so that it cannot be presented to
+    /// another.
+    pub gateway: GatewayId,
 }
+
+/// The identifier of a gateway.
+pub type GatewayId = [u8; 16];
 
 impl CredentialRequest {
     /// Encodes the request into `out` and returns the number of bytes
     /// written.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
         let mut e = Encoder::new(out);
-        e.map(6).map_err(full)?;
+        e.map(7).map_err(full)?;
         e.u64(0).map_err(full)?;
         e.u64(FORMAT_VERSION).map_err(full)?;
         e.u64(1).map_err(full)?;
@@ -97,6 +103,8 @@ impl CredentialRequest {
         e.bytes(&self.key.0).map_err(full)?;
         e.u64(5).map_err(full)?;
         e.bytes(&self.nonce).map_err(full)?;
+        e.u64(6).map_err(full)?;
+        e.bytes(&self.gateway).map_err(full)?;
         Ok(e.len())
     }
 
@@ -105,7 +113,7 @@ impl CredentialRequest {
         cbor::validate(payload).map_err(Error::Encoding)?;
         let mut d = Decoder::new(payload);
         match d.map() {
-            Ok(6) => {}
+            Ok(7) => {}
             Ok(_) => return Err(Error::Fields),
             Err(error) => return Err(Error::Encoding(error)),
         }
@@ -124,6 +132,8 @@ impl CredentialRequest {
         let key = IdempotencyKey(*d.bytes_exact().map_err(Error::Encoding)?);
         field(&mut d, 5)?;
         let nonce = *d.bytes_exact().map_err(Error::Encoding)?;
+        field(&mut d, 6)?;
+        let gateway = *d.bytes_exact().map_err(Error::Encoding)?;
         d.end().map_err(Error::Encoding)?;
         Ok(Self {
             journal,
@@ -131,6 +141,7 @@ impl CredentialRequest {
             instance,
             key,
             nonce,
+            gateway,
         })
     }
 
@@ -176,6 +187,8 @@ pub enum Denial {
     Signature(envelope::Error),
     /// The request was presented before.
     Replayed,
+    /// The request is for another gateway.
+    OtherGateway,
     /// The gateway cannot remember another request in this epoch, and so
     /// refuses rather than risk accepting a replay.
     Full,
@@ -190,6 +203,7 @@ impl core::fmt::Display for Denial {
             Self::NotHolder => f.write_str("requester does not hold the lease"),
             Self::Signature(error) => write!(f, "signature: {error}"),
             Self::Replayed => f.write_str("request presented before"),
+            Self::OtherGateway => f.write_str("request for another gateway"),
             Self::Full => f.write_str("no room to remember the request"),
         }
     }
@@ -209,21 +223,22 @@ struct Seen<const NONCES: usize> {
 /// `NONCES` requests per agent and epoch.
 #[derive(Debug, Clone)]
 pub struct Gateway<const AGENTS: usize, const NONCES: usize> {
+    id: GatewayId,
     seen: [Option<Seen<NONCES>>; AGENTS],
 }
 
-impl<const AGENTS: usize, const NONCES: usize> Default for Gateway<AGENTS, NONCES> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<const AGENTS: usize, const NONCES: usize> Gateway<AGENTS, NONCES> {
-    /// A gateway that has seen nothing.
-    pub const fn new() -> Self {
+    /// A gateway with the identifier `id` that has seen nothing.
+    pub const fn new(id: GatewayId) -> Self {
         Self {
+            id,
             seen: [None; AGENTS],
         }
+    }
+
+    /// The gateway's identifier.
+    pub const fn id(&self) -> GatewayId {
+        self.id
     }
 
     /// The highest epoch the gateway has seen for `journal`.
@@ -239,7 +254,8 @@ impl<const AGENTS: usize, const NONCES: usize> Gateway<AGENTS, NONCES> {
     /// record of the agent as read at `now`, and remembers it if it is
     /// admitted. Returns the request.
     ///
-    /// The request is admitted only if its epoch is not lower than any the
+    /// The request is admitted only if it is for this gateway, its epoch is
+    /// not lower than any the
     /// gateway has seen, the record is active with this epoch and instance
     /// and has not expired, the request is signed by the writer of the
     /// epoch, and its nonce is new in the epoch.
@@ -251,6 +267,9 @@ impl<const AGENTS: usize, const NONCES: usize> Gateway<AGENTS, NONCES> {
     ) -> Result<CredentialRequest, Denial> {
         let unverified = Unverified::parse(bytes).map_err(|error| Denial::Request(error.into()))?;
         let request = CredentialRequest::decode(unverified.payload()).map_err(Denial::Request)?;
+        if request.gateway != self.id {
+            return Err(Denial::OtherGateway);
+        }
         let record = record
             .filter(|record| record.journal() == request.journal)
             .ok_or(Denial::UnknownAgent)?;

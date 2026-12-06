@@ -16,7 +16,7 @@ use pas_journal::envelope::{self, Signer};
 use pas_journal::journal::{self, Journal, verify};
 use pas_lease::authority::{Outcome, Refusal, State};
 use pas_lease::holder::Holder;
-use pas_lease::request::{Grants, Operation, Request};
+use pas_lease::request::{Entries, Grants, Operation, Request};
 use pas_model::Timestamp;
 
 #[test]
@@ -28,7 +28,7 @@ fn a_request_round_trips_and_keeps_its_grant_account() {
         at: Timestamp(5),
         operation: Operation::BeginHandover {
             instance: SOURCE,
-            entry: &entry,
+            entries: Entries::List(&[&entry, &entry]),
             grants: Grants::List(GRANTS),
         },
     };
@@ -117,7 +117,14 @@ fn n_con_01_a_second_activation_is_refused_and_changes_nothing() {
     );
     let entry = append(&mut journal, &destination_key(), Body::Message(CONTENT));
     assert_eq!(
-        renew(&mut authority, &destination_key(), 2, loser, &entry, 10_002),
+        renew(
+            &mut authority,
+            &destination_key(),
+            2,
+            loser,
+            &[&entry],
+            10_002
+        ),
         Err(Refusal::WrongInstance)
     );
     assert_eq!(*authority.inspect(&AGENT).unwrap(), before);
@@ -160,7 +167,7 @@ fn n_flt_02_the_source_resumes_only_by_abort_and_a_late_destination_is_refused()
     // The source has fenced itself: it can neither renew nor append.
     let fenced = journal.store().0.last().unwrap().clone();
     assert_eq!(
-        renew(&mut authority, &source_key(), 1, SOURCE, &fenced, 4_000),
+        renew(&mut authority, &source_key(), 1, SOURCE, &[&fenced], 4_000),
         Err(Refusal::StaleEpoch { current: 2 })
     );
     let mut scratch = [0u8; 1024];
@@ -208,7 +215,20 @@ fn n_flt_02_the_source_resumes_only_by_abort_and_a_late_destination_is_refused()
             certificate: &certificate,
         },
     );
-    renew(&mut authority, &source_key(), 3, SOURCE, &transfer, 6_000).unwrap();
+    // Until the holder reports it, the head lags behind the lease.
+    assert_eq!(
+        renew(&mut authority, &source_key(), 3, SOURCE, &[], 5_500),
+        Err(Refusal::WrongEntry)
+    );
+    renew(
+        &mut authority,
+        &source_key(),
+        3,
+        SOURCE,
+        &[&transfer],
+        6_000,
+    )
+    .unwrap();
     append(&mut journal, &source_key(), Body::Message(CONTENT));
 
     // The destination comes back and is refused.
@@ -349,7 +369,7 @@ fn n_priv_03_a_party_cannot_hand_itself_the_lease() {
             3_000,
             Operation::BeginHandover {
                 instance: SOURCE,
-                entry: &transfer,
+                entries: Entries::List(&[&transfer]),
                 grants: Grants::List(GRANTS),
             },
         );
@@ -446,7 +466,7 @@ fn a_takeover_waits_for_expiry_and_attaches_at_the_known_head() {
         &new_writer,
         2,
         DESTINATION,
-        &transfer,
+        &[&transfer],
         expires + 2,
     )
     .unwrap();
@@ -454,35 +474,72 @@ fn a_takeover_waits_for_expiry_and_attaches_at_the_known_head() {
     // The former holder comes back and is refused.
     let last = current.store().0[1].clone();
     assert_eq!(
-        renew(&mut authority, &source_key(), 1, SOURCE, &last, expires + 3),
+        renew(
+            &mut authority,
+            &source_key(),
+            1,
+            SOURCE,
+            &[&last],
+            expires + 3
+        ),
         Err(Refusal::StaleEpoch { current: 2 })
     );
 }
 
-/// A renewal reports the holder's last entry: the head moves forward and
-/// never back, the same entry may be reported again, and a replayed
-/// request is refused.
+/// A renewal reports the entries appended since the head: the head moves
+/// only through entries that continue it. An entry that is not the next,
+/// that does not link, or that exists in no journal cannot move it; a
+/// renewal with no entries only extends the lease; a replayed request is
+/// refused.
 #[test]
-fn a_renewal_moves_the_head_forward_only() {
+fn a_renewal_moves_the_head_only_along_the_journal() {
     let (mut authority, mut journal) = running();
-    let reported = journal.store().0[1].clone();
     let older = journal.store().0[0].clone();
     let head = authority.inspect(&AGENT).unwrap().head;
     assert_eq!(head, *journal.position());
 
-    assert_eq!(
-        renew(&mut authority, &source_key(), 1, SOURCE, &older, 3_000),
-        Err(Refusal::Behind)
-    );
-    renew(&mut authority, &source_key(), 1, SOURCE, &reported, 3_000).unwrap();
+    // An entry reported twice does not continue the head.
+    assert!(matches!(
+        renew(&mut authority, &source_key(), 1, SOURCE, &[&older], 3_000),
+        Err(Refusal::Chain(chain::Error::OutOfSequence { .. }))
+    ));
+    // An entry far ahead, which no journal holds, does not either.
+    let invented = pas_journal::entry::Entry {
+        header: pas_journal::entry::Header {
+            journal: AGENT,
+            seq: 1_000_000,
+            prev: pas_model::Digest([0x66; 32]),
+            epoch: 1,
+            at: Timestamp(0),
+        },
+        body: Body::Message(CONTENT),
+    };
+    let mut scratch = [0u8; 1024];
+    let mut out = [0u8; 1024];
+    let length = invented
+        .seal(&source_key(), &mut scratch, &mut out)
+        .unwrap();
+    assert!(matches!(
+        renew(
+            &mut authority,
+            &source_key(),
+            1,
+            SOURCE,
+            &[&out[..length]],
+            3_001
+        ),
+        Err(Refusal::Chain(chain::Error::OutOfSequence { .. }))
+    ));
+    assert_eq!(authority.inspect(&AGENT).unwrap().head, head);
 
+    renew(&mut authority, &source_key(), 1, SOURCE, &[], 3_002).unwrap();
     let bytes = request(
         &source_key(),
         1,
-        3_000,
+        3_002,
         Operation::Renew {
             instance: SOURCE,
-            entry: &reported,
+            entries: Entries::List(&[]),
         },
     );
     assert_eq!(
@@ -491,7 +548,21 @@ fn a_renewal_moves_the_head_forward_only() {
     );
 
     let next = append(&mut journal, &source_key(), Body::Message(CONTENT));
-    renew(&mut authority, &source_key(), 1, SOURCE, &next, 5_000).unwrap();
+    let after = append(&mut journal, &source_key(), Body::Message(CONTENT));
+    // Skipping an entry breaks the chain.
+    assert!(matches!(
+        renew(&mut authority, &source_key(), 1, SOURCE, &[&after], 5_000),
+        Err(Refusal::Chain(chain::Error::OutOfSequence { .. }))
+    ));
+    renew(
+        &mut authority,
+        &source_key(),
+        1,
+        SOURCE,
+        &[&next, &after],
+        5_001,
+    )
+    .unwrap();
     assert_eq!(authority.inspect(&AGENT).unwrap().head, *journal.position());
 }
 

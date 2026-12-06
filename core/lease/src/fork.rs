@@ -3,7 +3,9 @@
 //! A fork has authority that is narrowed or divided from its parent's, never
 //! more. [`Shares::attenuate`] checks every grant of a fork against the
 //! parent grant it names, and keeps, for each parent grant with a limit,
-//! the sum of the limits given to all of its forks so far.
+//! the sum of the limits given to all of its forks so far; [`Shares::left`]
+//! is what remains of the limit for the parent itself. Parent and forks
+//! together can never spend more than the parent's limit.
 //!
 //! The parent's grants must come from the parent's verified state; this
 //! module does not verify them.
@@ -33,8 +35,9 @@ pub enum Widening {
     /// The grant's limit is in another unit than its parent's, or missing
     /// when its parent has one.
     Unit(GrantId),
-    /// The grant's limit, with the limits already given to other forks from
-    /// the same parent grant, exceeds the parent's limit.
+    /// The grant's limit, with what the parent has spent and the limits
+    /// already given to other forks from the same parent grant, exceeds the
+    /// parent's limit.
     Limit(GrantId),
 }
 
@@ -58,13 +61,30 @@ impl Shares {
         self.given.get(&(*parent, grant)).copied().unwrap_or(0)
     }
 
+    /// What is left of the limit of `grant` of agent `parent` for the
+    /// parent itself, once the shares given to forks are taken out: the
+    /// parent may spend no more than this under the grant. `None` if the
+    /// grant has no limit.
+    pub fn left(&self, parent: &AgentId, grant: &Grant) -> Option<u64> {
+        grant
+            .limit
+            .as_ref()
+            .map(|limit| limit.amount.saturating_sub(self.given(parent, grant.id)))
+    }
+
     /// Checks that every grant of a fork of `parent` is attenuated from the
     /// parent grant it names, and records the limits it takes. If any grant
     /// is not, nothing is recorded.
+    ///
+    /// `spent` is what the parent has spent so far under each of its grants,
+    /// from its verified state. A fork can take only what the parent has
+    /// neither spent nor given to other forks, and what it takes is no
+    /// longer the parent's: the limit is divided, not copied.
     pub fn attenuate(
         &mut self,
         parent: &AgentId,
         parent_grants: &[Grant],
+        spent: &[(GrantId, u64)],
         fork_grants: &[Grant],
     ) -> Result<(), Widening> {
         let mut taken: Vec<(GrantId, u64)> = Vec::new();
@@ -97,7 +117,12 @@ impl Shares {
                     .as_ref()
                     .filter(|own| own.unit == limit.unit)
                     .ok_or(Widening::Unit(id))?;
-                let already = self.given(parent, from.id)
+                let spent = spent
+                    .iter()
+                    .filter(|(grant, _)| *grant == from.id)
+                    .map(|(_, amount)| *amount)
+                    .fold(0u64, u64::saturating_add);
+                let already = self.given(parent, from.id).saturating_add(spent)
                     + taken
                         .iter()
                         .filter(|(grant, _)| *grant == from.id)

@@ -11,12 +11,12 @@
 //! nothing is sent over a network.
 
 use pas_journal::certificate::{self, Certificate, Reason};
-use pas_journal::chain::Position;
-use pas_journal::entry::{self, Body, Entry};
+use pas_journal::chain::{self, Position};
+use pas_journal::entry::Body;
 use pas_journal::envelope::{self, KEY_LEN, Signer};
 use pas_model::{AgentId, Timestamp};
 
-use crate::request::{self, CONTEXT_LEASE_REQUEST, Instance, Operation, Request};
+use crate::request::{self, CONTEXT_LEASE_REQUEST, Entries, Instance, Operation, Request};
 
 /// The largest signed certificate, in bytes.
 pub const MAX_CERTIFICATE_LEN: usize = 256;
@@ -123,17 +123,14 @@ pub enum Refusal {
     DeadlinePassed,
     /// The lease has not expired, so it cannot be taken over.
     NotExpired,
-    /// The journal entry in the request is not a valid signed entry of the
-    /// writer.
-    Entry(entry::Error),
-    /// The journal entry is of another journal or epoch, or of a kind the
-    /// operation does not take.
+    /// A reported journal entry does not continue the journal from the
+    /// authority's head: it is not the next in sequence, does not link,
+    /// is not signed by the writer of its epoch, or is not a valid entry.
+    Chain(chain::Error),
+    /// A reported journal entry is of another epoch, or of a kind the
+    /// operation does not take, or the entries do not bring the head to
+    /// the record's writer and epoch.
     WrongEntry,
-    /// The journal entry is behind what the authority knows.
-    Behind,
-    /// The journal entry is at the head the authority knows, but is another
-    /// entry.
-    Diverged,
     /// The epoch cannot advance further.
     EpochExhausted,
     /// The certificate could not be produced.
@@ -158,10 +155,8 @@ impl core::fmt::Display for Refusal {
             Self::Replayed => f.write_str("request not later than the last one"),
             Self::DeadlinePassed => f.write_str("deadline to activate has passed"),
             Self::NotExpired => f.write_str("lease has not expired"),
-            Self::Entry(error) => write!(f, "journal entry: {error}"),
-            Self::WrongEntry => f.write_str("journal entry of another journal, epoch or kind"),
-            Self::Behind => f.write_str("journal entry behind the known head"),
-            Self::Diverged => f.write_str("journal entry differs from the known head"),
+            Self::Chain(error) => write!(f, "journal entry does not continue the head: {error}"),
+            Self::WrongEntry => f.write_str("journal entry of another epoch or kind"),
             Self::EpochExhausted => f.write_str("epochs exhausted"),
             Self::Certificate(error) => write!(f, "certificate: {error}"),
         }
@@ -347,19 +342,13 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
                 Outcome::Activated { expires }
             }
 
-            Operation::Renew { instance, entry } => {
+            Operation::Renew { instance, entries } => {
                 holder(&record, &instance, request.at)?;
-                let sealed = Entry::open(entry, &record.writer).map_err(Refusal::Entry)?;
-                match sealed.entry.body {
-                    Body::LeaseTransfer { .. } => return Err(Refusal::WrongEntry),
-                    Body::CertifiedTransfer { to, epoch, .. }
-                        if to != record.writer || epoch != record.epoch =>
-                    {
-                        return Err(Refusal::WrongEntry);
-                    }
-                    _ => {}
+                let (head, handover) = self.follow(&record, entries)?;
+                if handover {
+                    return Err(Refusal::WrongEntry);
                 }
-                record.head = advance(&record, &sealed.entry, sealed.digest)?;
+                record.head = head;
                 let expires = later(now, self.term);
                 record.state = State::Active {
                     instance,
@@ -370,19 +359,14 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
             }
 
             Operation::BeginHandover {
-                instance, entry, ..
+                instance, entries, ..
             } => {
                 holder(&record, &instance, request.at)?;
-                let sealed = Entry::open(entry, &record.writer).map_err(Refusal::Entry)?;
-                let Body::LeaseTransfer { to, epoch } = sealed.entry.body else {
-                    return Err(Refusal::WrongEntry);
-                };
-                if Some(epoch) != record.epoch.checked_add(1) {
+                let (head, handover) = self.follow(&record, entries)?;
+                let (to, epoch) = (head.writer, head.epoch);
+                if !handover || Some(epoch) != record.epoch.checked_add(1) {
                     return Err(Refusal::WrongEntry);
                 }
-                let mut head = advance(&record, &sealed.entry, sealed.digest)?;
-                head.epoch = epoch;
-                head.writer = to;
                 let deadline = later(now, self.handover);
                 record.state = State::Pending {
                     deadline,
@@ -486,6 +470,40 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
         Ok(outcome)
     }
 
+    /// Follows the reported entries from the head, as a verifier of the
+    /// journal does, and returns the head after them and whether the last
+    /// of them is a handover. After a handover the head names the next
+    /// writer and epoch.
+    ///
+    /// The head moves only through entries that continue it: each is
+    /// verified against the position before it, so it links to the head
+    /// and is signed by the writer of its epoch, or certified by this
+    /// authority. Every entry must be of the record's epoch, nothing may
+    /// follow a handover, and the head must end at the record's writer and
+    /// epoch unless a handover ends it.
+    fn follow(&self, record: &Record, entries: Entries<'_>) -> Result<(Position, bool), Refusal> {
+        let mut head = Position {
+            authority: Some(self.public_key()),
+            ..record.head
+        };
+        let mut handover = false;
+        for bytes in entries.iter() {
+            if handover {
+                return Err(Refusal::WrongEntry);
+            }
+            let sealed = head.accept(bytes).map_err(Refusal::Chain)?;
+            if sealed.entry.header.epoch != record.epoch {
+                return Err(Refusal::WrongEntry);
+            }
+            handover = matches!(sealed.entry.body, Body::LeaseTransfer { .. });
+        }
+        if !handover && (head.writer != record.writer || head.epoch != record.epoch) {
+            return Err(Refusal::WrongEntry);
+        }
+        head.authority = None;
+        Ok((head, handover))
+    }
+
     /// Signs a certificate for `writer` to continue the journal in `epoch`,
     /// at the authority's head and nowhere else.
     fn certify(
@@ -529,37 +547,6 @@ fn holder(record: &Record, instance: &Instance, at: Timestamp) -> Result<(), Ref
         return Err(Refusal::Replayed);
     }
     Ok(())
-}
-
-/// The head after `entry`, which the writer signed, or why the entry does
-/// not move it.
-///
-/// The authority does not see the entries between its head and `entry`; it
-/// relies on the writer's signature, as the writer is the only party that
-/// can append in its epoch.
-fn advance(
-    record: &Record,
-    entry: &Entry<'_>,
-    digest: pas_model::Digest,
-) -> Result<Position, Refusal> {
-    let header = &entry.header;
-    if header.journal != record.head.journal || header.epoch != record.epoch {
-        return Err(Refusal::WrongEntry);
-    }
-    let next = header.seq.checked_add(1).ok_or(Refusal::WrongEntry)?;
-    if next < record.head.seq {
-        return Err(Refusal::Behind);
-    }
-    if next == record.head.seq && digest != record.head.prev {
-        return Err(Refusal::Diverged);
-    }
-    Ok(Position {
-        seq: next,
-        prev: digest,
-        epoch: record.epoch,
-        writer: record.writer,
-        ..record.head
-    })
 }
 
 fn later(now: Timestamp, milliseconds: u64) -> Timestamp {
