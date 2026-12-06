@@ -146,7 +146,8 @@ the one before and be signed by the writer of its epoch or certified by
 the authority. Every entry MUST be of the record's `epoch`, none may be a
 handover (section 4.2 reports those), and after them the head MUST be at
 the record's `writer` and `epoch`: after an abort or a takeover the holder
-reports its certified transfer first. If all of this holds, `head` becomes
+reports its certified transfer first, and a renewal without it, even one
+with no entries, is refused. If all of this holds, `head` becomes
 the position after the last entry and `expires` becomes `now + T`;
 otherwise the renewal is refused and `head` does not move. The head
 therefore never names an entry that no journal holds.
@@ -270,8 +271,8 @@ The authority MUST NOT issue a takeover certificate for a record in state
 `principal`, in state `Active` after `expires`, or in state `Pending` after
 `deadline`: the record becomes `epoch: epoch + 1`, `writer`: the named
 writer, `state: Pending { deadline, source: none }`, and the authority
-issues a takeover
-certificate for that epoch and writer. The new writer appends the certified
+issues a takeover certificate for that epoch and writer. A writer that is
+not a valid public key is refused. The new writer appends the certified
 lease transfer after `head`, and activates as in section 4.1.
 
 The new holder needs the journal up to the authority's `head`. A copy that
@@ -352,7 +353,9 @@ continues the parent's journal and never acts under the parent's identity.
 **Fork** (`[5, instance, agent-id, writer: key, principal: key]`), signed
 by the parent's writer, in state `Active` with the same instance: the new
 agent, its first writer and its principal. The authority refuses it if the
-new identifier is the parent's or is registered already, and otherwise
+new identifier is the parent's or is registered already, or if the writer
+or the principal is not a valid public key (`journal.md`, section 4), and
+otherwise
 registers the new agent in state `Pending` at epoch 0, with its own genesis
 position. Its fork origin (PAS-0001, section 4.1) is the parent's
 identifier and the parent's `head`. The parent's lease is not changed.
@@ -427,5 +430,9 @@ not package an earlier point of the journal.
   that has used up its capacity until the epoch changes. A real gateway
   would bound the nonces it keeps by time: a timestamp in the request,
   requests outside a window refused, the nonces inside it remembered.
+- A holder chooses the identifier of its fork, so it can register an
+  identifier another party meant to use. Deriving the fork's identifier
+  from the parent's identifier and head, or requiring the operator's
+  approval of a registration, would prevent this; neither is specified.
 - `T`, `M` and the renewal interval are deployment choices; this document
   gives no defaults beyond the example of section 6.4.

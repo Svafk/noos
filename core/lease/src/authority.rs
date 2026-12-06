@@ -135,6 +135,8 @@ pub enum Refusal {
     EpochExhausted,
     /// The certificate could not be produced.
     Certificate(certificate::Error),
+    /// A key the request names is not a valid Ed25519 public key.
+    InvalidKey,
 }
 
 impl core::fmt::Display for Refusal {
@@ -159,6 +161,7 @@ impl core::fmt::Display for Refusal {
             Self::WrongEntry => f.write_str("journal entry of another epoch or kind"),
             Self::EpochExhausted => f.write_str("epochs exhausted"),
             Self::Certificate(error) => write!(f, "certificate: {error}"),
+            Self::InvalidKey => f.write_str("not a valid public key"),
         }
     }
 }
@@ -406,6 +409,9 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
             }
 
             Operation::TakeOver { writer, deadline } => {
+                if !envelope::valid_key(&writer) {
+                    return Err(Refusal::InvalidKey);
+                }
                 let ended = match record.state {
                     State::Active { expires, .. } => expires,
                     State::Pending { deadline, .. } => deadline,
@@ -431,6 +437,9 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
                 principal,
             } => {
                 holder(&record, &instance, request.at)?;
+                if !envelope::valid_key(&writer) || !envelope::valid_key(&principal) {
+                    return Err(Refusal::InvalidKey);
+                }
                 if agent == record.journal() || self.inspect(&agent).is_some() {
                     return Err(Refusal::AlreadyRegistered);
                 }

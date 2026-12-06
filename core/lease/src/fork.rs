@@ -122,12 +122,14 @@ impl Shares {
                     .filter(|(grant, _)| *grant == from.id)
                     .map(|(_, amount)| *amount)
                     .fold(0u64, u64::saturating_add);
-                let already = self.given(parent, from.id).saturating_add(spent)
-                    + taken
-                        .iter()
-                        .filter(|(grant, _)| *grant == from.id)
-                        .map(|(_, amount)| amount)
-                        .sum::<u64>();
+                let already = taken
+                    .iter()
+                    .filter(|(grant, _)| *grant == from.id)
+                    .map(|(_, amount)| *amount)
+                    .fold(
+                        self.given(parent, from.id).saturating_add(spent),
+                        u64::saturating_add,
+                    );
                 if already
                     .checked_add(own.amount)
                     .is_none_or(|total| total > limit.amount)

@@ -105,6 +105,61 @@ fn n_priv_02_a_fork_needs_a_new_identity_and_the_parents_lease() {
     );
 }
 
+/// A fork or a takeover that names a key no one can sign with is refused:
+/// the agent could never be activated, and a transfer to it could not be
+/// appended. Nothing changes; the same requests with valid keys succeed.
+#[test]
+fn a_fork_or_takeover_to_an_invalid_key_is_refused() {
+    // y = 0 is a point of small order: it decodes, but is weak.
+    const WEAK: [u8; 32] = [0; 32];
+    let (mut lease, _) = running();
+    let before = *lease.inspect(&AGENT).unwrap();
+
+    for (writer, principal) in [
+        (WEAK, Signer::public_key(&principal_key())),
+        (Signer::public_key(&child_key()), WEAK),
+    ] {
+        let bytes = request(
+            &source_key(),
+            1,
+            3_000,
+            Operation::Fork {
+                instance: SOURCE,
+                agent: CHILD,
+                writer,
+                principal,
+            },
+        );
+        assert_eq!(submit(&mut lease, &bytes, 3_000), Err(Refusal::InvalidKey));
+    }
+    assert!(lease.inspect(&CHILD).is_none());
+    fork(&mut lease, SOURCE, CHILD, 3_001).unwrap();
+
+    let expires = 2_000 + TERM;
+    let takeover = |writer: [u8; 32]| {
+        request(
+            &principal_key(),
+            1,
+            expires,
+            Operation::TakeOver {
+                writer,
+                deadline: Timestamp(expires + HANDOVER),
+            },
+        )
+    };
+    assert_eq!(
+        submit(&mut lease, &takeover(WEAK), expires),
+        Err(Refusal::InvalidKey)
+    );
+    assert_eq!(lease.inspect(&AGENT).unwrap().epoch, before.epoch);
+    certified(
+        &mut lease,
+        &takeover(Signer::public_key(&destination_key())),
+        expires,
+    );
+    assert_eq!(lease.inspect(&AGENT).unwrap().epoch, 2);
+}
+
 /// N-PRIV-02, twin: a fork with a new identifier is registered with its
 /// origin at the parent's head; its own writer activates it in its own
 /// epoch, and the parent's lease is unchanged.
