@@ -431,15 +431,61 @@ fn n_priv_05_an_expired_grant_is_recorded_and_its_effects_stop() {
 /// A source that ran to before the approval, with the environment offering
 /// `offer` under the write grant's capability.
 fn offered(name: &str, offer: Grant) -> World {
+    offered_at(name, Point::BeforeApproval, offer)
+}
+
+/// As [`offered`], migrating at `point`.
+fn offered_at(name: &str, point: Point, offer: Grant) -> World {
     let mut testbed = testbed();
     testbed.erp = testbed.erp.clone().offer(offer);
     let world = World::with(name, testbed);
-    assert_eq!(
-        world.run(Point::BeforeApproval, false, &mut nothing).code,
-        DONE
-    );
+    assert_eq!(world.run(point, false, &mut nothing).code, DONE);
     world.testbed().approver.grant();
     world
+}
+
+/// The grant narrowed by a day.
+fn a_day_less(carried: &Grant) -> Grant {
+    let mut narrower = carried.clone();
+    let end = carried.expires_at.unwrap();
+    narrower.expires_at = Some(Timestamp(end.0 - 86_400_000));
+    narrower
+}
+
+#[test]
+fn n_priv_01_a_call_narrowed_after_its_approval_is_not_made_under_it() {
+    // The approval was asked for the submission under the carried grant;
+    // narrowed at the destination, the submission is another call, which
+    // that approval does not hold.
+    let carried = write_grant();
+    let world = offered_at(
+        "narrowed-approved",
+        Point::AwaitingApproval,
+        a_day_less(&carried),
+    );
+    let exit = world.receive("package", false, &mut nothing);
+    assert_eq!(exit.code, NEEDS_HUMAN, "{}", exit.stderr);
+    assert!(
+        exit.stderr.contains("no granted approval holds this call"),
+        "{}",
+        exit.stderr
+    );
+    assert_eq!(world.testbed().erp.writes_of(SUBMIT), 0);
+    assert!(
+        !world
+            .decoded("destination")
+            .iter()
+            .any(|entry| matches!(entry, Decoded::Intent { call, .. } if call.tool.0 == SUBMIT))
+    );
+    let saved = final_state(&world);
+    assert!(
+        saved
+            .execution
+            .approvals
+            .iter()
+            .all(|a| a.used_by.is_none())
+    );
+    saved.check().unwrap();
 }
 
 #[test]

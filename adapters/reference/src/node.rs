@@ -27,7 +27,7 @@ use pas_model::authority::{Grant, GrantId};
 use pas_model::codec::{decode_strict, encode};
 use pas_model::effect::{Message, ResultStatus, ToolCall, ToolResult};
 use pas_model::memory::Fact;
-use pas_model::task::StepId;
+use pas_model::task::{Decision as TaskDecision, Rule, StepId};
 use pas_model::{AgentId, EffectClass, IdempotencyKey, JournalSeq, State, Timestamp, Value};
 use pas_package::records::{Decoded, decode, records};
 use pas_package::{Contents, Destination, Expect, Verified};
@@ -569,7 +569,8 @@ impl<R: Read, W: Write> Node<R, W> {
         class: EffectClass,
         call: &ToolCall,
     ) -> Result<Answer, Failure> {
-        self.grant_holds(call)?;
+        let now = self.now()?;
+        self.grant_holds(call, now)?;
         self.renew()?;
         let holder = self
             .holder
@@ -608,22 +609,51 @@ impl<R: Read, W: Write> Node<R, W> {
     /// Whether the grant `call` names still holds: no credential is asked
     /// for, and no intent announced, under a grant that ended (PAS-0003 §5;
     /// PAS-0001 §5 rule 8). An effect that needs one waits for a person.
-    fn grant_holds(&self, call: &ToolCall) -> Result<(), Failure> {
+    /// A grant that expired since step 12 no longer holds either.
+    fn grant_holds(&self, call: &ToolCall, now: Timestamp) -> Result<(), Failure> {
         let Some(id) = call.grant else {
             return Ok(());
         };
-        let holds = self
-            .state
-            .capabilities
-            .grants
-            .iter()
-            .any(|grant| grant.id == id && grant.revoked_at.is_none());
+        let holds = self.state.capabilities.grants.iter().any(|grant| {
+            grant.id == id
+                && grant.revoked_at.is_none()
+                && grant.expires_at.is_none_or(|end| now < end)
+        });
         if holds {
             Ok(())
         } else {
             Err(Failure::NeedsHuman(format!(
                 "grant {} ended; {} needs it",
                 id.0, call.tool.0
+            )))
+        }
+    }
+
+    /// Whether `call` may be made under its tool's approval rule: if a
+    /// constraint requires approval for the tool, a granted approval that
+    /// nothing has used holds exactly this call (PAS-0001 §5 rule 11,
+    /// PAS-0003 §6.1). A call that differs from the approved one, as after
+    /// its grant was narrowed, waits for a new approval: no intent is
+    /// announced for it.
+    fn approved(&self, call: &ToolCall) -> Result<(), Failure> {
+        let required = self.state.intent.constraints.iter().any(|constraint| {
+            matches!(&constraint.rule, Rule::ApprovalRequired { tool, .. } if *tool == call.tool)
+        });
+        if !required {
+            return Ok(());
+        }
+        let digest = call.digest();
+        let covered = self.state.execution.approvals.iter().any(|approval| {
+            matches!(approval.decision, TaskDecision::Granted { .. })
+                && approval.used_by.is_none()
+                && approval.call.digest() == digest
+        });
+        if covered {
+            Ok(())
+        } else {
+            Err(Failure::NeedsHuman(format!(
+                "no granted approval holds this call of {}",
+                call.tool.0
             )))
         }
     }
@@ -663,7 +693,11 @@ impl<R: Read, W: Write> Node<R, W> {
                 reply => return Err(Failure::Other(format!("offer: {reply:?}"))),
             };
             let bound = pas_migration::bound(&grant, offered.as_ref());
-            if bound != grant {
+            if bound.tools.is_empty() {
+                // An offer that shares no tool with the grant leaves nothing
+                // of it.
+                self.end_grant(index, now)?;
+            } else if bound != grant {
                 self.narrow(index, bound, now)?;
             }
         }
@@ -747,7 +781,9 @@ impl<R: Read, W: Write> Node<R, W> {
     ) -> Result<Option<Ended>, Failure> {
         let (key, class, call) = scenario::new_call_at(&self.state, step)
             .ok_or_else(|| Failure::Other(format!("no call for step {}", step.0)))?;
-        self.grant_holds(&call)?;
+        let now = self.now()?;
+        self.grant_holds(&call, now)?;
+        self.approved(&call)?;
         self.intent(key, class, &call)?;
         match self.erp(key, class, &call)? {
             Answer::Value(value) => {

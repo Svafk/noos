@@ -38,9 +38,15 @@ pub fn rebind(grants: &[Grant], now: Timestamp) -> Vec<(GrantId, Disposition)> {
 /// dimension, so never more than `carried` in any of them.
 ///
 /// - Tools: those in both, in the order of `carried`.
-/// - Limit: the lower, if both are in the same unit; a limit in another
-///   unit cannot be compared and leaves the carried one. An offer with a
-///   limit narrows a grant that has none.
+/// - Limit: the lower, if both are in the same unit. A limit in another
+///   unit cannot be compared: the carried one stays, so the result is
+///   never more than the grant, but it may be more than the issuer offers;
+///   such an offer is not honoured as a narrowing. An offer with a limit
+///   narrows a grant that has none.
+///
+/// An offer that shares no tool with the grant gives a grant with no
+/// tools; a caller ends the grant rather than keep one that allows
+/// nothing.
 /// - Expiry: the earlier. An offer with an expiry narrows a grant that has
 ///   none.
 ///
