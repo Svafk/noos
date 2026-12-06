@@ -2,8 +2,9 @@
 //!
 //! [`write`] signs the entries of [`crate::journal`] and appends them to a
 //! `pas-journal` store. [`read`] verifies a stored journal and decodes the
-//! content of its entries, so that a state can be compared with what was
-//! signed instead of with what a caller says was signed.
+//! content of its entries with `pas_package::records`, so that a state can
+//! be compared with what was signed instead of with what a caller says was
+//! signed.
 //!
 //! The signing key is derived from a fixed seed that is printed in this
 //! file. It protects nothing and exists so that the example is repeatable.
@@ -13,11 +14,9 @@ use pas_journal::chain::{MAX_ENTRY_LEN, Position};
 use pas_journal::entry::Body;
 use pas_journal::journal::{self, Journal};
 use pas_journal::store::{MemoryStore, Store};
-use pas_model::authority::Grant;
-use pas_model::codec::{StrictError, decode_strict, encode};
-use pas_model::effect::{Message, ToolCall, ToolResult};
-use pas_model::memory::Fact;
+use pas_model::codec::encode;
 use pas_model::{Digest, JournalSeq, SCHEMA_VERSION, Timestamp};
+use pas_package::records::{Decoded, NotModelContent, decode};
 
 use crate::{Entry, Point, state};
 
@@ -46,19 +45,11 @@ pub enum ReadError<E> {
     /// result with its intent does not hold.
     Journal(journal::Error<E>),
     /// The content of entry `seq` is not the one valid encoding of what its
-    /// kind holds.
+    /// kind holds, or the entry declares a schema of the state model that
+    /// `pas-package` does not read.
     Content {
         /// The position of the entry.
         seq: u64,
-        /// Why the content was rejected.
-        error: StrictError,
-    },
-    /// Entry `seq` declares a schema this crate does not read.
-    Schema {
-        /// The position of the entry.
-        seq: u64,
-        /// The declared version.
-        model: u64,
     },
 }
 
@@ -141,35 +132,22 @@ pub fn read<S: Store>(
         let sealed = position
             .accept(bytes)
             .map_err(|error| ReadError::Journal(journal::Error::Chain { seq, error }))?;
-        let content = |error| ReadError::Content { seq, error };
-        entries.push(match sealed.entry.body {
-            Body::Message(bytes) => {
-                Entry::Message(decode_strict::<Message>(bytes).map_err(content)?)
-            }
-            Body::ActionIntent { key, class, call } => Entry::Intent {
-                key,
-                class,
-                call: decode_strict::<ToolCall>(call).map_err(content)?,
-            },
-            Body::ActionResult {
+        let decoded = decode(&sealed).map_err(|NotModelContent| ReadError::Content { seq })?;
+        entries.push(match decoded {
+            Decoded::Message(message) => Entry::Message(message),
+            Decoded::Intent { key, class, call } => Entry::Intent { key, class, call },
+            Decoded::Result {
                 key,
                 intent,
                 result,
-                ..
             } => Entry::Result {
                 key,
                 intent: JournalSeq(intent),
-                result: decode_strict::<ToolResult>(result).map_err(content)?,
+                result,
             },
-            Body::MemoryFact(bytes) => Entry::Fact(decode_strict::<Fact>(bytes).map_err(content)?),
-            Body::Grant(bytes) => Entry::Grant(decode_strict::<Grant>(bytes).map_err(content)?),
-            Body::SchemaDeclaration { model } if model != u64::from(SCHEMA_VERSION) => {
-                return Err(ReadError::Schema { seq, model });
-            }
-            Body::SchemaDeclaration { .. }
-            | Body::LeaseTransfer { .. }
-            | Body::CertifiedTransfer { .. }
-            | Body::Checkpoint { .. } => Entry::Other,
+            Decoded::Fact(fact) => Entry::Fact(fact),
+            Decoded::Grant(grant) => Entry::Grant(grant),
+            Decoded::Other => Entry::Other,
         });
     }
     Ok(entries)

@@ -427,6 +427,7 @@ dependencies = [
  "ed25519-dalek",
  "pas-journal",
  "pas-model",
+ "pas-package",
 ]
 
 [[package]]
