@@ -43,13 +43,14 @@ cargo test -p pas-conformance-journal
 | N-RPL-05 | entry of another agent's journal, written by the same key | Runs |
 | N-RPL-06 | entry payload signed under another context label | Runs |
 | N-RBK-07 | `tests/stoolap.rs`: a Stoolap store's directory replaced, after a restart, by a copy taken three rounds earlier; refused against the known head, valid on its own; an earlier position reconstructed from the entries | Runs |
-| N-FLT-09 | `tests/stoolap.rs`: a process appending to a Stoolap store killed with `SIGKILL` at eight moments; each store reopens to a valid prefix of what was written and takes the next entry at its head | Runs |
+| N-FLT-09 | `tests/stoolap.rs`: a process appending to a Stoolap store killed with `SIGKILL` once it has reported 1 to 1,110 of its 1,200 entries, at eight points; each store keeps at least the entries reported before the kill, reopens to a valid prefix of what was written and takes the next entry at its head | Runs |
 
 N-RBK-07 reads the store only through the `Store` trait, which has no
 history query; that a runtime does not use the engine's history elsewhere is
 not something this suite can see. In N-FLT-09 the adapter writes an entry
 and the head in one transaction, so there is no moment between the two to
-kill at; the case kills at varied moments from outside the process.
+kill at; the case kills at varied points from outside the process, set by
+the number of entries the writer reports, not by time.
 
 ## Cases bound to the package and to ownership
 

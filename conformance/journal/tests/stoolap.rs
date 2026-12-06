@@ -7,10 +7,10 @@
 //! and read back only through the `Store` trait: nothing here asks the
 //! engine for its own history.
 
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
-use std::{env, fs, thread};
+use std::{env, fs};
 
 use pas_conformance_journal::{AGENT_A, AT, CONTENT, VecStore, genesis, intent, result, writer};
 use pas_journal::chain::{MAX_ENTRY_LEN, Position};
@@ -25,6 +25,9 @@ use pas_storage_stoolap::StoolapStore;
 const WRITER_DIR: &str = "PAS_CONFORMANCE_KILLED_WRITER_DIR";
 /// Rounds the killed writer appends, unless it is killed first.
 const WRITER_ROUNDS: u32 = 400;
+/// The prefix of the killed writer's report of how many entries the store
+/// has taken.
+const REPORT: &str = "pas-conformance-appended ";
 
 fn fresh(name: &str) -> PathBuf {
     let dir = env::temp_dir().join(format!(
@@ -184,7 +187,8 @@ fn n_rbk_07_a_restored_earlier_store_is_refused_against_the_known_head() {
 }
 
 /// The writer N-FLT-09 kills. It does nothing unless this test binary was
-/// started by that case.
+/// started by that case. After each round it reports on its standard
+/// output how many entries the store has taken.
 #[test]
 fn n_flt_09_killed_writer() {
     let Some(dir) = env::var_os(WRITER_DIR) else {
@@ -195,17 +199,24 @@ fn n_flt_09_killed_writer() {
         genesis(AGENT_A, &writer()),
     )
     .unwrap();
-    append_rounds(&mut journal, 0..WRITER_ROUNDS);
+    let mut report = io::stdout();
+    for round in 0..WRITER_ROUNDS {
+        append_rounds(&mut journal, round..round + 1);
+        writeln!(report, "{REPORT}{}", journal.position().seq).unwrap();
+        report.flush().unwrap();
+    }
     journal.into_store().close().unwrap();
 }
 
 /// N-FLT-09: a process appending to the store is killed (`SIGKILL` on
-/// Unix) at a different moment in each trial. On restart the store opens,
-/// the journal verifies, it is a prefix of what the writer was writing
-/// entry for entry, and the next entry is appended at its head. An entry is
-/// one row written in one transaction, so there is no moment between the
-/// entry and the head; killing at varied moments is what this case can do
-/// from outside the process.
+/// Unix) at a different point in each trial: once it has reported a given
+/// number of entries, while it goes on appending. On restart the store
+/// opens, keeps at least the entries reported before the kill, the journal
+/// verifies, it is a prefix of what the writer was writing entry for entry,
+/// and the next entry is appended at its head. An entry is one row written
+/// in one transaction, so there is no moment between the entry and the
+/// head; killing at varied points is what this case can do from outside the
+/// process.
 #[test]
 fn n_flt_09_a_killed_append_leaves_a_valid_prefix() {
     let all = expected(WRITER_ROUNDS);
@@ -214,25 +225,47 @@ fn n_flt_09_a_killed_append_leaves_a_valid_prefix() {
     let mut buffer = vec![0u8; MAX_ENTRY_LEN];
     let mut lengths = Vec::new();
 
-    for (trial, delay) in [200u64, 350, 500, 700, 900, 1200, 1600, 2100]
+    for (trial, threshold) in [1u64, 60, 150, 300, 480, 690, 900, 1110]
         .into_iter()
         .enumerate()
     {
         let dir = base.join(format!("db-{trial}"));
         let mut child = Command::new(&exe)
-            .args(["--exact", "n_flt_09_killed_writer", "--test-threads=1"])
+            .args([
+                "--exact",
+                "n_flt_09_killed_writer",
+                "--test-threads=1",
+                "--nocapture",
+            ])
             .env(WRITER_DIR, &dir)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        thread::sleep(Duration::from_millis(delay));
+        let mut reported = 0;
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            if let Some(count) = line.unwrap().strip_prefix(REPORT) {
+                reported = count.parse().unwrap();
+                if reported >= threshold {
+                    break;
+                }
+            }
+        }
         let _ = child.kill();
         child.wait().unwrap();
+        assert!(
+            reported >= threshold,
+            "trial {trial}: the writer stopped at {reported}"
+        );
 
         let store = StoolapStore::open(&dir).unwrap();
         let found = read_all(&store);
         assert!(found.len() <= all.len());
+        assert!(
+            found.len() as u64 >= reported,
+            "trial {trial}: {reported} reported, {} kept",
+            found.len()
+        );
         assert_eq!(found, all[..found.len()], "trial {trial}: not a prefix");
         let head = verify(&store, genesis(AGENT_A, &writer()), None, &mut buffer)
             .unwrap_or_else(|error| panic!("trial {trial}: {error:?}"));
