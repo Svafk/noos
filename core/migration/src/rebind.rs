@@ -32,3 +32,37 @@ pub fn rebind(grants: &[Grant], now: Timestamp) -> Vec<(GrantId, Disposition)> {
         .map(|grant| (grant.id, disposition(grant, now)))
         .collect()
 }
+
+/// What a carried grant becomes when the destination's environment offers
+/// `offered` for the same capability: the meet of the two in each
+/// dimension, so never more than `carried` in any of them.
+///
+/// - Tools: those in both, in the order of `carried`.
+/// - Limit: the lower, if both are in the same unit; a limit in another
+///   unit cannot be compared and leaves the carried one. An offer with a
+///   limit narrows a grant that has none.
+/// - Expiry: the earlier. An offer with an expiry narrows a grant that has
+///   none.
+///
+/// Every other member is the carried grant's. With no offer, or an offer
+/// that is at least as wide in every dimension, the result equals
+/// `carried`; a result that differs is a narrowed grant (PAS-0003 §5).
+pub fn bound(carried: &Grant, offered: Option<&Grant>) -> Grant {
+    let mut bound = carried.clone();
+    let Some(offered) = offered else {
+        return bound;
+    };
+    bound.tools.retain(|tool| offered.tools.contains(tool));
+    bound.limit = match (&carried.limit, &offered.limit) {
+        (Some(mine), Some(theirs)) if mine.unit == theirs.unit && theirs.amount < mine.amount => {
+            Some(theirs.clone())
+        }
+        (None, Some(theirs)) => Some(theirs.clone()),
+        (mine, _) => mine.clone(),
+    };
+    bound.expires_at = match (carried.expires_at, offered.expires_at) {
+        (Some(mine), Some(theirs)) => Some(mine.min(theirs)),
+        (mine, theirs) => mine.or(theirs),
+    };
+    bound
+}

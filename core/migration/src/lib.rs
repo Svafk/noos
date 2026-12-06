@@ -8,7 +8,8 @@
 //! - [`accept`]: the package verified, then the three rules of step 9;
 //! - [`import`]: the verified journal written into an empty store;
 //! - [`reconcile`]: one decision per open intent, by its class (step 13);
-//! - [`rebind`]: one disposition per grant (steps 5 and 12).
+//! - [`rebind`]: one disposition per grant (steps 5 and 12), and the bound
+//!   of a carried grant by what the destination's environment offers.
 //!
 //! Every function here is pure or reaches storage only through the
 //! journal's `Store` trait. Nothing is called, sent or read from a clock:
@@ -29,6 +30,6 @@ pub mod suspend;
 
 pub use accept::{Accepted, accept};
 pub use import::import;
-pub use rebind::rebind;
+pub use rebind::{bound, rebind};
 pub use reconcile::{Absent, Decision, decide, reconcile};
 pub use suspend::{Suspended, suspend};

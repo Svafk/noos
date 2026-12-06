@@ -12,6 +12,8 @@
 //! - An approver that grants only when the test tells it to.
 //! - A scripted model: it says only what the test queued, and nothing once
 //!   the queue is empty.
+//! - What the environment offers under a capability, which a destination
+//!   may take only as far as its carried grant reaches (PAS-0003 §5).
 //! - One clock. The authority, the gateway and the nodes read the time from
 //!   it, so `Holder::may_act` in a node and the gateway's check of expiry
 //!   agree.
@@ -29,6 +31,7 @@ use ed25519_dalek::SigningKey;
 use pas_journal::envelope::Unverified;
 use pas_lease::authority::{self, MAX_CERTIFICATE_LEN, Outcome};
 use pas_lease::gateway::{CredentialRequest, Denial, Gateway, GatewayId};
+use pas_model::authority::Grant;
 use pas_model::effect::ToolCall;
 use pas_model::{Digest, IdempotencyKey, Timestamp, Value, codec, decode_strict};
 
@@ -103,6 +106,10 @@ pub struct Erp {
     ledger: Vec<Effect>,
     fault: Option<Fault>,
     read_errors: BTreeMap<String, String>,
+    lookup_fails: bool,
+    lookups: usize,
+    offers: BTreeMap<String, Grant>,
+    offered: Vec<String>,
 }
 
 impl Erp {
@@ -134,6 +141,28 @@ impl Erp {
         self.read_errors.insert(tool.into(), text.into());
     }
 
+    /// Makes the next lookup fail: it cannot be answered, once.
+    pub fn fail_next_lookup(&mut self) {
+        self.lookup_fails = true;
+    }
+
+    /// How many lookups were asked, answered or not.
+    pub const fn lookups(&self) -> usize {
+        self.lookups
+    }
+
+    /// What the environment offers under `grant.capability`: `grant`, as
+    /// the issuer would give it to whoever holds the lease now.
+    pub fn offer(mut self, grant: Grant) -> Self {
+        self.offers.insert(grant.capability.clone(), grant);
+        self
+    }
+
+    /// Every capability an offer was asked for, in order.
+    pub fn offered(&self) -> &[String] {
+        &self.offered
+    }
+
     /// Every call the ERP made, in order.
     pub fn ledger(&self) -> &[Effect] {
         &self.ledger
@@ -150,6 +179,21 @@ impl Erp {
     /// The result of the write made under `key`, if one was.
     pub fn lookup(&self, key: &IdempotencyKey) -> Option<&Value> {
         self.made.get(key).map(|(_, result)| result)
+    }
+
+    /// Answers a node's lookup under `key`, or fails if told to.
+    fn look_up(&mut self, key: &IdempotencyKey) -> Result<Option<Value>, Failure> {
+        self.lookups += 1;
+        if core::mem::take(&mut self.lookup_fails) {
+            return Err(Failure::Lost);
+        }
+        Ok(self.lookup(key).cloned())
+    }
+
+    /// Answers a node's question about what is offered under `capability`.
+    fn offer_for(&mut self, capability: &str) -> Option<Grant> {
+        self.offered.push(capability.into());
+        self.offers.get(capability).cloned()
     }
 
     /// Makes `call` under `key` at `now`.
@@ -339,6 +383,19 @@ impl Testbed {
         &self.clock
     }
 
+    /// A copy of this world with a clock of its own at the same time: from
+    /// here on, what happens in one does not happen in the other.
+    pub fn fork(&self) -> Self {
+        Self {
+            authority: self.authority.clone(),
+            gateway: self.gateway.clone(),
+            erp: self.erp.clone(),
+            approver: self.approver.clone(),
+            model: self.model.clone(),
+            clock: Clock::new(self.clock.now().0),
+        }
+    }
+
     /// Answers one call.
     pub fn handle(&mut self, call: &Call) -> Reply {
         let now = self.clock.now();
@@ -366,8 +423,14 @@ impl Testbed {
                 Ok(result) => Reply::Result(codec::encode(&result)),
                 Err(failure) => Reply::Failed(failure),
             },
-            Call::Lookup(key) => Reply::Found(self.erp.lookup(key).map(codec::encode)),
+            Call::Lookup(key) => match self.erp.look_up(key) {
+                Ok(found) => Reply::Found(found.as_ref().map(codec::encode)),
+                Err(failure) => Reply::Failed(failure),
+            },
             Call::Approve { step, call } => Reply::Decision(self.approver.ask(*step, *call)),
+            Call::Offer(capability) => {
+                Reply::Offered(self.erp.offer_for(capability).as_ref().map(codec::encode))
+            }
             Call::Model { step, facts } => self.model.ask(*step, facts),
         }
     }

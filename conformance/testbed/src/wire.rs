@@ -13,6 +13,8 @@
 //!                                              ; ToolCall of the state model
 //!       / [4, key: bstr .size 16]              ; an ERP lookup by key
 //!       / [5, step: uint, call: bstr .size 32] ; an approval of a call
+//!       / [6, capability: tstr]                ; what the environment
+//!                                              ; offers under a capability
 //!       / [7, step: uint, facts: [* uint]]     ; a question to the model, with
 //!                                              ; the ids of the facts it is given
 //!
@@ -25,6 +27,7 @@
 //!       / [5, 5, error: tstr]                  ; the tool answered with an error
 //!       / [6, result: bstr / null]
 //!       / [7, 0] / [7, 1 / 2, approver: tstr]  ; pending, granted, denied
+//!       / [8, grant: bstr / null]              ; a Grant of the state model
 //!       / [9]                                  ; the model has nothing to say
 //!       / [9, text: tstr, fact: tstr / null, proposal: bstr / null]
 //!
@@ -77,6 +80,8 @@ pub enum Call {
         /// The digest of the call to approve.
         call: Digest,
     },
+    /// Ask the environment what it offers under a capability.
+    Offer(String),
     /// Ask the model what it says at a step.
     Model {
         /// The step.
@@ -115,6 +120,9 @@ pub enum Reply {
     Found(Option<Vec<u8>>),
     /// The approver's decision.
     Decision(Decision),
+    /// What the environment offers under the capability: a `Grant` of the
+    /// state model, encoded, or nothing.
+    Offered(Option<Vec<u8>>),
     /// What the model said.
     Said(Said),
     /// The model has nothing scripted: no text, which a node must not
@@ -450,6 +458,11 @@ impl Call {
                 e.u64(u64::from(*step))?;
                 e.bytes(&call.0)
             }),
+            Self::Offer(capability) => encoded(FIXED + capability.len(), |e| {
+                e.array(2)?;
+                e.u64(6)?;
+                e.str(capability)
+            }),
             Self::Model { step, facts } => encoded(FIXED + 9 * facts.len(), |e| {
                 e.array(3)?;
                 e.u64(7)?;
@@ -479,6 +492,7 @@ impl Call {
                 step: u32::try_from(d.u64()?).map_err(|_| Error::Shape)?,
                 call: Digest(*d.bytes_exact::<32>()?),
             },
+            (6, 2) => Self::Offer(d.str()?.to_owned()),
             (7, 3) => {
                 let step = u32::try_from(d.u64()?).map_err(|_| Error::Shape)?;
                 let count = d.array()?;
@@ -488,7 +502,7 @@ impl Call {
                 let facts = (0..count).map(|_| d.u64()).collect::<Result<_, _>>()?;
                 Self::Model { step, facts }
             }
-            (0..=5 | 7, _) => return Err(Error::Shape),
+            (0..=7, _) => return Err(Error::Shape),
             (kind, _) => return Err(Error::UnknownCall(kind)),
         };
         d.end()?;
@@ -752,6 +766,11 @@ impl Reply {
                     e.str(approver)
                 }
             }),
+            Self::Offered(grant) => encoded(FIXED + grant.as_ref().map_or(0, Vec::len), |e| {
+                e.array(2)?;
+                e.u64(8)?;
+                optional_bytes(e, grant.as_deref())
+            }),
             Self::Said(said) => {
                 let size = said.text.len()
                     + said.fact.as_ref().map_or(0, String::len)
@@ -883,6 +902,12 @@ impl Reply {
                     _ => return Err(Error::Shape),
                 })
             }
+            (8, 2) => Self::Offered(if d.peek()? == Kind::Null {
+                d.null()?;
+                None
+            } else {
+                Some(d.bytes()?.to_vec())
+            }),
             (9, 1) => Self::Silent,
             (9, 4) => {
                 let text = d.str()?.to_owned();
@@ -904,7 +929,7 @@ impl Reply {
                     proposal,
                 })
             }
-            (0..=7 | 9, _) => return Err(Error::Shape),
+            (0..=9, _) => return Err(Error::Shape),
             (kind, _) => return Err(Error::UnknownReply(kind)),
         };
         d.end()?;

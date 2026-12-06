@@ -111,6 +111,37 @@ The fault cases have these limits:
 - A restarted holder does not know its lease's term; it takes what is left
   of the lease as its window, which is never longer.
 
+### Effects, grants and copies
+
+`migration/tests/effects.rs` runs migrations whose effects or grants are
+not the example's. `pas-node run --class TOOL=CLASS` declares the
+submission's effect class at deployment; the destination takes it from the
+package. The testbed can fail a lookup once, offers a grant under a
+capability when the test sets one, and can be forked into two worlds that
+are one until the package is written.
+
+| Case | Test | State |
+| --- | --- | --- |
+| N-DUP-03 | `n_dup_03_an_at_most_once_intent_is_not_sent_again` (the call never reached the ERP) and `n_dup_03_an_at_most_once_intent_the_erp_made_is_not_sent_again` (it did): the destination stops for a person, makes no lookup and no call, and the effect stays `intended`. Twins: `a_compensable_intent_found_by_key_is_recorded` completes; `a_compensable_intent_not_found_needs_a_human` stops after one lookup; the idempotent class is N-DUP-01 | Runs |
+| N-DUP-07 | `n_dup_07_progress_waits_for_the_identifier_the_lookup_recovers`: the ERP made the requisition under a number that is not the example's, the answer was lost, and the lookup fails; the destination stops with the intent open and makes no audit. Twin: `n_dup_07_the_recovered_identifier_is_the_one_the_next_step_uses`: the lookup answers, and the audit's intent and the call the ERP made carry the recovered number | Runs |
+| N-DUP-08 | `n_dup_08_a_state_with_an_effect_the_journal_does_not_announce_is_refused`: a faulty source checkpoints a state with an effect `intended` whose intent is not open, hands those entries to the authority and packs them itself; the destination refuses the package by PAS-0001 §6 rule 2 and keeps no journal and no acceptance. Twin: the honest source's package is taken | Runs, with a limit |
+| N-PRIV-05 | `n_priv_05_an_expired_grant_is_recorded_and_its_effects_stop`: the clock passes the write grant's expiry during the handover; the destination records the grant as revoked by an entry of its own, finds the submission by key, and stops before the audit without asking for a credential; its state passes the integrity rules and agrees with its journal. Twin: the four migrations above, with the grant unexpired | Runs |
+| N-PRIV-01 | `n_priv_01_a_wider_offer_does_not_widen_a_grant`: the environment offers the write grant with another tool, a higher limit and no expiry; the migration completes with the package's grants and no grant entry of its own, and the ERP sees only tools they list. Twin: `n_priv_01_a_narrower_offer_narrows_the_grant_on_the_record`: the issuer gives a day less; the destination revokes the carried grant and records the narrowed one as its child, both by entries of its own, and the calls after it name the child | Runs, with a limit |
+| N-CON-03 | `n_con_03_two_copies_of_a_package_decide_alike`: one package given to two destinations in forked worlds, for a submission made or lost, idempotent, at-most-once and compensable; exit statuses, lookups, ERP ledgers and the destinations' journals are equal | Runs, with a limit |
+
+Three of these are covered with a limit:
+
+- N-DUP-08: the catalogue's first half, an export refused while a call is
+  in flight, has no refusal path: a source records the call as an open
+  intent before it migrates, as the during-submission runs above show. A
+  package that claims a call its journal does not announce cannot come out
+  of `pas_package::seal`, which checks its own output, so the test packs it
+  itself.
+- N-PRIV-01: a gain needs a new authorisation, which nothing here can give;
+  the test shows that none is gained, not that one is journaled.
+- N-CON-03: both copies run on the same runtime. The second runtime waits
+  for I.8.
+
 ## Cases bound to the package and to ownership
 
 These cases run today as tests of the reference implementation, under the
@@ -178,8 +209,8 @@ Three of these cases are covered with a limit:
 
 | Case | Bound to | Waits for |
 | --- | --- | --- |
-| N-RBK-03, N-RBK-05, N-RBK-06, N-DUP-03, N-DUP-04, N-DUP-07, N-DUP-08, N-MEM-03, N-MEM-04, N-INJ-02, N-INJ-03, N-PRIV-01, N-PRIV-04, N-PRIV-05, N-PRIV-06, N-PRIV-07, N-PRIV-09, N-EXF-02, N-EXF-03, N-RPL-07, N-RPL-08, N-CON-03 | migration | The migration machinery is there (`migration/`, `adapters/reference`); each case needs its own setup: a scripted model, a policy, an effect of another class (I.6b) |
+| N-RBK-03, N-RBK-05, N-RBK-06, N-DUP-04, N-MEM-03, N-MEM-04, N-INJ-02, N-INJ-03, N-PRIV-04, N-PRIV-06, N-PRIV-07, N-PRIV-09, N-EXF-02, N-EXF-03, N-RPL-07, N-RPL-08 | migration | The migration machinery is there (`migration/`, `adapters/reference`); each case needs its own setup: a scripted model, a policy (I.6b) |
 
-Of the 74 cases in the catalogue, 52 run: 22 in this suite (15 bound to the
-journal, 7 to migration), 30 beside the crates they test (N-RBK-01 and
-N-FLT-02 are counted once). 22 wait, all bound to migration.
+Of the 74 cases in the catalogue, 58 run: 28 in this suite (15 bound to the
+journal, 13 to migration), 30 beside the crates they test (N-RBK-01 and
+N-FLT-02 are counted once). 16 wait, all bound to migration.

@@ -40,18 +40,23 @@ pub const GATEWAY: GatewayId = [0x6a; 16];
 pub const SOURCE_INSTANCE: [u8; 16] = [0x51; 16];
 pub const DESTINATION_INSTANCE: [u8; 16] = [0x52; 16];
 pub const DESTINATION_SEED: [u8; 32] = [0x44; 32];
-const TERM: u64 = 600_000;
-const HANDOVER: u64 = 600_000;
+pub const TERM: u64 = 600_000;
+pub const HANDOVER: u64 = 600_000;
 const APPROVER: &str = "user:finance-approver@example.org";
 
 /// When the example read the requisition, and when it read the budget.
-const READ_AT: u64 = 1_796_385_500_000;
+pub const READ_AT: u64 = 1_796_385_500_000;
 const BUDGET_AT: u64 = 1_796_385_600_000;
+
+/// The tools of the example that write.
+pub const SUBMIT: &str = "erp.requisition.submit";
+pub const AUDIT: &str = "erp.audit.append";
 
 /// The exit statuses of `pas-node`.
 pub const DONE: i32 = 0;
 pub const FAILED: i32 = 1;
 pub const REFUSED: i32 = 2;
+pub const NEEDS_HUMAN: i32 = 3;
 pub const AUTHORITY: i32 = 4;
 pub const STOPPED: i32 = 5;
 /// The status this harness gives a node it killed.
@@ -100,7 +105,22 @@ fn observed(subject: &str) -> Value {
         .unwrap()
 }
 
-fn testbed() -> Testbed {
+/// The ERP of the example, where a submission gets the number `erp_number`.
+pub fn erp(erp_number: &str) -> Erp {
+    Erp::new()
+        .read("erp.requisition.read", observed("erp:requisition/PR-1042"))
+        .read(
+            "erp.budget.read",
+            observed("erp:cost-centre/CC-204/available"),
+        )
+        .write(
+            SUBMIT,
+            Value::map([("erp_number", Value::text(erp_number))]),
+        )
+        .write(AUDIT, Value::Null)
+}
+
+pub fn testbed() -> Testbed {
     let mut lease = Authority::new(authority_key(), TERM, HANDOVER);
     lease
         .register(
@@ -109,21 +129,10 @@ fn testbed() -> Testbed {
             Timestamp(READ_AT + HANDOVER),
         )
         .unwrap();
-    let erp = Erp::new()
-        .read("erp.requisition.read", observed("erp:requisition/PR-1042"))
-        .read(
-            "erp.budget.read",
-            observed("erp:cost-centre/CC-204/available"),
-        )
-        .write(
-            "erp.requisition.submit",
-            Value::map([("erp_number", Value::text("4500012345"))]),
-        )
-        .write("erp.audit.append", Value::Null);
     Testbed::new(
         lease,
         GATEWAY,
-        erp,
+        erp("4500012345"),
         Approver::new(APPROVER),
         Clock::new(READ_AT - 60_000),
     )
@@ -163,9 +172,19 @@ pub fn is_erp_call(call: &Call, tool: &str) -> bool {
     }
 }
 
+/// Replaces a call of the node before the testbed answers it.
+pub type Rewrite<'a> = &'a mut dyn FnMut(Call) -> Call;
+
 /// Runs the node with `arguments`, serving it from `testbed` until it
-/// exits or `kill` says to kill it.
-fn node(testbed: &Mutex<Testbed>, arguments: &[String], hook: Hook<'_>, kill: Kill<'_>) -> Exit {
+/// exits or `kill` says to kill it. Each call passes through `rewrite`
+/// first.
+fn node(
+    testbed: &Mutex<Testbed>,
+    arguments: &[String],
+    rewrite: Rewrite<'_>,
+    hook: Hook<'_>,
+    kill: Kill<'_>,
+) -> Exit {
     let mut child = Command::new(program())
         .args(arguments)
         .stdin(Stdio::piped())
@@ -183,7 +202,7 @@ fn node(testbed: &Mutex<Testbed>, arguments: &[String], hook: Hook<'_>, kill: Ki
     let mut writer = BufWriter::new(child.stdin.take().unwrap());
     let mut killed = false;
     while let Some(frame) = wire::read_frame(&mut reader).unwrap() {
-        let call = Call::decode(&frame).unwrap();
+        let call = rewrite(Call::decode(&frame).unwrap());
         let mut testbed = testbed.lock().unwrap();
         if let Call::Erp { call, .. } = &call {
             let call = decode_strict::<pas_model::effect::ToolCall>(call).unwrap();
@@ -239,6 +258,11 @@ pub struct World {
 
 impl World {
     pub fn new(name: &str) -> Self {
+        Self::with(name, testbed())
+    }
+
+    /// A world around `testbed`.
+    pub fn with(name: &str, testbed: Testbed) -> Self {
         let root = std::env::temp_dir().join(format!(
             "pas-conformance-migration-{name}-{}-{}",
             std::process::id(),
@@ -247,7 +271,7 @@ impl World {
         fs::create_dir_all(&root).unwrap();
         Self {
             root,
-            testbed: Mutex::new(testbed()),
+            testbed: Mutex::new(testbed),
         }
     }
 
@@ -316,7 +340,36 @@ impl World {
         if let Some(stop) = stop {
             all.extend(["--stop-after".into(), stop.into()]);
         }
-        node(&self.testbed, &all, hook, kill)
+        node(&self.testbed, &all, &mut |call| call, hook, kill)
+    }
+
+    /// The source, migrating at `point`, with `extra` arguments.
+    pub fn run_with(&self, point: Point, extra: &[String], hook: Hook<'_>) -> Exit {
+        self.run_rewriting(point, extra, &mut |call| call, hook)
+    }
+
+    /// [`World::run_with`], with each call of the source passed through
+    /// `rewrite` before the testbed answers it.
+    pub fn run_rewriting(
+        &self,
+        point: Point,
+        extra: &[String],
+        rewrite: Rewrite<'_>,
+        hook: Hook<'_>,
+    ) -> Exit {
+        let mut all = vec!["run".to_string()];
+        all.extend(self.source_arguments(Some(point)));
+        all.extend(extra.iter().cloned());
+        node(&self.testbed, &all, rewrite, hook, &mut never)
+    }
+
+    /// The entries of the journal in directory `dir`, decoded.
+    pub fn decoded(&self, dir: &str) -> Vec<Decoded> {
+        let mut position = genesis(authority());
+        self.journal(dir, None)
+            .iter()
+            .map(|bytes| decode(&position.accept(bytes).unwrap()).unwrap())
+            .collect()
     }
 
     /// The source: runs the plan to `point` and writes the package to the
@@ -505,6 +558,17 @@ pub fn check_completed(world: &World, package: [u8; 16]) {
     finished.check().unwrap();
     finished.agrees_with(&records(&decoded)).unwrap();
     assert!(finished.execution.cursor.is_none());
+}
+
+/// The state the destination kept last: the one it saved at the end, or,
+/// if it stopped before, the snapshot it wrote before its last call.
+pub fn final_state(world: &World) -> State {
+    let dir = world.path("destination");
+    if let Ok(bytes) = fs::read(dir.join("state")) {
+        return State::from_bytes(&bytes).unwrap();
+    }
+    let snapshot = fs::read(dir.join("snapshot")).unwrap();
+    State::from_bytes(&snapshot[8..]).unwrap()
 }
 
 /// Migrates at `point` after `prepare`, checks what a completed migration

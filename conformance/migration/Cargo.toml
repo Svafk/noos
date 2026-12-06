@@ -11,6 +11,7 @@ enterprise-procurement = { path = "../../examples/enterprise-procurement" }
 pas-conformance-testbed = { path = "../testbed" }
 pas-journal = { path = "../../core/journal" }
 pas-lease = { path = "../../core/lease" }
+pas-migration = { path = "../../core/migration" }
 pas-model = { path = "../../core/model" }
 pas-package = { path = "../../core/package" }
 pas-runtime-reference = { path = "../../adapters/reference" }

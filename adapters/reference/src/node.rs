@@ -23,11 +23,12 @@ use pas_lease::gateway::{CredentialRequest, GatewayId};
 use pas_lease::holder::Holder;
 use pas_lease::request::{Disposition, Entries, Grants, Instance, Operation, Request};
 use pas_migration::{Absent, Decision as Reconcile};
+use pas_model::authority::{Grant, GrantId};
 use pas_model::codec::{decode_strict, encode};
 use pas_model::effect::{Message, ResultStatus, ToolCall, ToolResult};
 use pas_model::memory::Fact;
 use pas_model::task::StepId;
-use pas_model::{AgentId, EffectClass, IdempotencyKey, State, Timestamp, Value};
+use pas_model::{AgentId, EffectClass, IdempotencyKey, JournalSeq, State, Timestamp, Value};
 use pas_package::records::{Decoded, decode, records};
 use pas_package::{Contents, Destination, Expect, Verified};
 use pas_storage_stoolap::StoolapStore;
@@ -250,6 +251,10 @@ pub struct Config {
     pub gateway: GatewayId,
     /// This instance.
     pub instance: Instance,
+    /// Effect classes the deployment declares for tools, in place of the
+    /// example's. Only a source that deploys the agent reads them; a
+    /// destination takes every class from the package.
+    pub classes: Vec<(String, EffectClass)>,
 }
 
 impl Config {
@@ -564,6 +569,7 @@ impl<R: Read, W: Write> Node<R, W> {
         class: EffectClass,
         call: &ToolCall,
     ) -> Result<Answer, Failure> {
+        self.grant_holds(call)?;
         self.renew()?;
         let holder = self
             .holder
@@ -599,6 +605,118 @@ impl<R: Read, W: Write> Node<R, W> {
         }
     }
 
+    /// Whether the grant `call` names still holds: no credential is asked
+    /// for, and no intent announced, under a grant that ended (PAS-0003 §5;
+    /// PAS-0001 §5 rule 8). An effect that needs one waits for a person.
+    fn grant_holds(&self, call: &ToolCall) -> Result<(), Failure> {
+        let Some(id) = call.grant else {
+            return Ok(());
+        };
+        let holds = self
+            .state
+            .capabilities
+            .grants
+            .iter()
+            .any(|grant| grant.id == id && grant.revoked_at.is_none());
+        if holds {
+            Ok(())
+        } else {
+            Err(Failure::NeedsHuman(format!(
+                "grant {} ended; {} needs it",
+                id.0, call.tool.0
+            )))
+        }
+    }
+
+    /// Step 12 of PAS-0003: each grant again, at the destination's time.
+    ///
+    /// - A grant that ended (expired, revoked, bound to a device) is
+    ///   recorded as revoked by an entry of its own (PAS-0001 §5 rule 8);
+    ///   the effects that need it stop when they come.
+    /// - A carried grant is bounded by what the environment offers under its
+    ///   capability. A wider offer gains nothing. A narrower one is the
+    ///   issuer's authorisation to narrow (PAS-0003 §5): the carried grant
+    ///   is recorded as revoked, and the narrowed one as a new grant whose
+    ///   parent it is, before either is used.
+    fn rebind(&mut self) -> Result<(), Failure> {
+        let now = self.now()?;
+        for (id, disposition) in pas_migration::rebind(&self.state.capabilities.grants, now) {
+            let index = self
+                .state
+                .capabilities
+                .grants
+                .iter()
+                .position(|grant| grant.id == id)
+                .ok_or_else(|| Failure::Other("grant".into()))?;
+            let grant = self.state.capabilities.grants[index].clone();
+            if disposition != Disposition::Carried {
+                if grant.revoked_at.is_none() {
+                    self.end_grant(index, now)?;
+                }
+                continue;
+            }
+            let offered = match self.call(&Call::Offer(grant.capability.clone()))? {
+                Reply::Offered(None) => None,
+                Reply::Offered(Some(bytes)) => {
+                    Some(decode_strict::<Grant>(&bytes).map_err(fail("offer"))?)
+                }
+                reply => return Err(Failure::Other(format!("offer: {reply:?}"))),
+            };
+            let bound = pas_migration::bound(&grant, offered.as_ref());
+            if bound != grant {
+                self.narrow(index, bound, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces the grant at `index` by `narrowed`: the grant is recorded as
+    /// revoked, then `narrowed` as a new grant attenuated from it, each by
+    /// an entry of its own (PAS-0001 §5 rules 7 and 8).
+    fn narrow(&mut self, index: usize, mut narrowed: Grant, now: Timestamp) -> Result<(), Failure> {
+        let parent = self.state.capabilities.grants[index].id;
+        self.end_grant(index, now)?;
+        let seq = self.journal.position().seq;
+        let id = self
+            .state
+            .capabilities
+            .grants
+            .iter()
+            .map(|grant| grant.id.0)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        narrowed.id = GrantId(id);
+        narrowed.parent = Some(parent);
+        narrowed.granted_at = JournalSeq(seq);
+        narrowed.revoked_at = None;
+        let content = encode(&narrowed);
+        let appended = self.append(now, Body::Grant(&content))?;
+        if appended.seq != seq {
+            return Err(Failure::Other("the grant's entry moved".into()));
+        }
+        // The grants stay in ascending order of identifier.
+        self.state.capabilities.grants.push(narrowed);
+        scenario::on_entry(&mut self.state, seq);
+        Ok(())
+    }
+
+    /// Records the grant at `index` as revoked, by an entry at `now` that is
+    /// the grant with its revocation (PAS-0001 §5 rule 8).
+    fn end_grant(&mut self, index: usize, now: Timestamp) -> Result<(), Failure> {
+        let seq = self.journal.position().seq;
+        let mut ended = self.state.capabilities.grants[index].clone();
+        ended.revoked_at = Some(JournalSeq(seq));
+        let content = encode(&ended);
+        let appended = self.append(now, Body::Grant(&content))?;
+        if appended.seq != seq {
+            return Err(Failure::Other("the grant's entry moved".into()));
+        }
+        self.state.capabilities.grants[index] = ended;
+        scenario::on_entry(&mut self.state, seq);
+        Ok(())
+    }
+
     /// The model's assessment after the budget check.
     fn assess(&mut self) -> Result<(), Failure> {
         let (message, fact) = scenario::assessment();
@@ -627,8 +745,9 @@ impl<R: Read, W: Write> Node<R, W> {
         step: StepId,
         stop: Option<MigrateAt>,
     ) -> Result<Option<Ended>, Failure> {
-        let (key, class, call) = scenario::call_for(step)
+        let (key, class, call) = scenario::new_call_at(&self.state, step)
             .ok_or_else(|| Failure::Other(format!("no call for step {}", step.0)))?;
+        self.grant_holds(&call)?;
         self.intent(key, class, &call)?;
         match self.erp(key, class, &call)? {
             Answer::Value(value) => {
@@ -725,7 +844,7 @@ impl<R: Read, W: Write> Node<R, W> {
             .ok_or_else(|| Failure::Other("an open intent the state does not hold".into()))?;
         let call = effect
             .step
-            .and_then(scenario::call_for)
+            .and_then(|step| scenario::call_at(&self.state, step))
             .map(|(_, _, call)| call)
             .filter(|call| call.digest() == effect.call)
             .ok_or_else(|| Failure::NeedsHuman("an open intent of an unknown call".into()))?;
@@ -743,6 +862,13 @@ impl<R: Read, W: Write> Node<R, W> {
                 Reply::Found(None) if if_absent == Absent::Resend => true,
                 Reply::Found(None) => {
                     return Err(Failure::NeedsHuman(format!("effect {key:?} not found")));
+                }
+                // The intent stays open and keeps its status: another lookup
+                // may answer it. Nothing else is done before (PAS-0003 §6).
+                Reply::Failed(failure) => {
+                    return Err(Failure::NeedsHuman(format!(
+                        "the lookup of effect {key:?} failed: {failure:?}"
+                    )));
                 }
                 reply => return Err(Failure::Other(format!("lookup: {reply:?}"))),
             },
@@ -975,7 +1101,16 @@ pub fn run<R: Read, W: Write>(
     fs::create_dir_all(&config.dir).map_err(fail("directory"))?;
     let store = open_store(&config.path("journal"))?;
     let journal = Journal::create(store, genesis(config.authority)).map_err(fail("journal"))?;
-    let state = scenario::deployment_state();
+    let mut state = scenario::deployment_state();
+    for (tool, class) in &config.classes {
+        let declared = state
+            .capabilities
+            .tools
+            .iter_mut()
+            .find(|declared| declared.id.0 == *tool)
+            .ok_or_else(|| Failure::Other(format!("no tool {tool} to declare")))?;
+        declared.effect = *class;
+    }
     let mut node = Node::new(client, config, journal, state, source(), stop);
     node.deploy()?;
     node.activate()?;
@@ -1200,14 +1335,8 @@ impl<R: Read, W: Write> Node<R, W> {
         self.pause(Stop::Accept)?;
         self.renew()?;
 
-        // Step 12: a grant that does not carry over waits for a person.
-        let now = self.now()?;
-        if let Some((id, _)) = pas_migration::rebind(&self.state.capabilities.grants, now)
-            .into_iter()
-            .find(|(_, disposition)| *disposition != Disposition::Carried)
-        {
-            return Err(Failure::NeedsHuman(format!("grant {} ended", id.0)));
-        }
+        // Step 12.
+        self.rebind()?;
         self.pause(Stop::Rebind)?;
 
         // Steps 13 and 14.

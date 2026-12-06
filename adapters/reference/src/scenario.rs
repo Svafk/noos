@@ -86,6 +86,67 @@ pub fn call_for(step: StepId) -> Option<(IdempotencyKey, EffectClass, ToolCall)>
         })
 }
 
+/// The call the plan makes at `step` in `state`: [`call_for`], with what an
+/// earlier result decided filled in. The audit names the requisition's
+/// number at the ERP as the submission's recorded result gave it, not as
+/// the example wrote it (N-DUP-07). Its class is the one the state declares
+/// for its tool (PAS-0001 §5 rule 8), not the example's.
+pub fn call_at(state: &State, step: StepId) -> Option<(IdempotencyKey, EffectClass, ToolCall)> {
+    let (key, class, mut call) = call_for(step)?;
+    if call.args.get("erp_number").is_some() {
+        let number = submitted_number(state)?;
+        if let Value::Map(args) = &mut call.args {
+            args.insert("erp_number", Value::text(&number));
+        }
+    }
+    let class = state
+        .capabilities
+        .tools
+        .iter()
+        .find(|tool| tool.id == call.tool)
+        .map_or(class, |tool| tool.effect);
+    Some((key, class, call))
+}
+
+/// The call a new step makes at `step` in `state`: [`call_at`], under the
+/// grant that now stands for the one the example names. A grant that was
+/// narrowed at a migration is revoked, and its child holds what is left of
+/// it (PAS-0003 §5). An intent already made keeps its call (PAS-0003 §6).
+pub fn new_call_at(state: &State, step: StepId) -> Option<(IdempotencyKey, EffectClass, ToolCall)> {
+    let (key, class, mut call) = call_at(state, step)?;
+    let grants = &state.capabilities.grants;
+    while let Some(named) = call.grant
+        && grants
+            .iter()
+            .any(|grant| grant.id == named && grant.revoked_at.is_some())
+        && let Some(child) = grants
+            .iter()
+            .find(|grant| grant.parent == Some(named) && grant.revoked_at.is_none())
+    {
+        call.grant = Some(child.id);
+    }
+    Some((key, class, call))
+}
+
+/// The number the ERP gave the submitted requisition: the handle its
+/// confirmed result recorded.
+fn submitted_number(state: &State) -> Option<String> {
+    let at = state
+        .transactions
+        .effects
+        .iter()
+        .find_map(|effect| match effect.status {
+            EffectStatus::Confirmed { at } if effect.tool.0 == "erp.requisition.submit" => Some(at),
+            _ => None,
+        })?;
+    state
+        .world
+        .handles
+        .iter()
+        .find(|handle| handle.result == at)
+        .map(|handle| handle.id.clone())
+}
+
 fn message(index: usize) -> Message {
     match journal(Point::Completed).swap_remove(index) {
         Entry::Message(message) => message,
@@ -330,7 +391,7 @@ pub fn on_assessment(state: &mut State, said: u64, recorded: u64, mut fact: Fact
 /// tool, and lapses when the budget reading it rests on goes stale.
 pub fn on_approval_requested(state: &mut State, seq: u64, of: StepId) {
     on_entry(state, seq);
-    let Some((_, _, call)) = call_for(of) else {
+    let Some((_, _, call)) = new_call_at(state, of) else {
         return;
     };
     let Some(approver) =

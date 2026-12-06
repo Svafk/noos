@@ -7,7 +7,7 @@
 //! pas-node run     --dir D --package F --authority HEX32 --gateway HEX16
 //!                  --instance HEX16 --migrate-at POINT
 //!                  [--to-sign HEX32 --to-encrypt HEX32] [--abort]
-//!                  [--stop-after STOP]
+//!                  [--stop-after STOP] [--class TOOL=CLASS]
 //! pas-node receive --dir D --package F --authority HEX32 --gateway HEX16
 //!                  --instance HEX16 --seed HEX32 [--stop-after STOP]
 //! pas-node restart --dir D --package F --authority HEX32 --gateway HEX16
@@ -23,6 +23,10 @@
 //! `activate`, `accept`, `rebind` and `reconcile` at the destination.
 //! `restart` goes on in the directory of a node that stopped or was killed;
 //! with `--seed` it is a destination, without it the source.
+//! `--class`, given once, declares the effect class of one tool when `run`
+//! deploys the agent, in place of the example's: CLASS is `pure-read`,
+//! `idempotent`, `compensable` or `at-most-once`. A destination takes every
+//! class from the package.
 //!
 //! The node talks to the testbed over its standard input and output, one
 //! length-prefixed frame at a time, and writes what it does to standard
@@ -45,10 +49,12 @@ use std::process::ExitCode;
 use crate::keys::Keys;
 use crate::node::{self, Config, Finish, MigrateAt, Plan, Stop};
 use pas_conformance_testbed::wire::Client;
+use pas_model::EffectClass;
 use pas_package::Destination;
 
 const USAGE: &str = "usage: pas-node run --dir D --package F --authority HEX32 --gateway HEX16 \
---instance HEX16 --migrate-at POINT [--to-sign HEX32 --to-encrypt HEX32] [--abort] [--stop-after STOP]\n       \
+--instance HEX16 --migrate-at POINT [--to-sign HEX32 --to-encrypt HEX32] [--abort] [--stop-after STOP] \
+[--class TOOL=CLASS]\n       \
 pas-node receive --dir D --package F --authority HEX32 --gateway HEX16 --instance HEX16 \
 --seed HEX32 [--stop-after STOP]\n       \
 pas-node restart --dir D --package F --authority HEX32 --gateway HEX16 --instance HEX16 \
@@ -99,6 +105,7 @@ impl Arguments {
             authority: self.hex("authority")?,
             gateway: self.hex("gateway")?,
             instance: self.hex("instance")?,
+            classes: Vec::new(),
         })
     }
 
@@ -143,6 +150,24 @@ impl Arguments {
             )),
         };
         Ok(Plan { migrate, abort })
+    }
+
+    /// `--class TOOL=CLASS`, given once.
+    fn classes(&self) -> Result<Vec<(String, EffectClass)>, String> {
+        let Some(declared) = self.0.get("class") else {
+            return Ok(Vec::new());
+        };
+        let (tool, class) = declared
+            .split_once('=')
+            .ok_or_else(|| format!("--class {declared} is not TOOL=CLASS"))?;
+        let class = match class {
+            "pure-read" => EffectClass::PureRead,
+            "idempotent" => EffectClass::Idempotent,
+            "compensable" => EffectClass::Compensable,
+            "at-most-once" => EffectClass::AtMostOnce,
+            other => return Err(format!("no effect class {other}")),
+        };
+        Ok(vec![(tool.into(), class)])
     }
 }
 
@@ -211,7 +236,8 @@ fn start(
     arguments: &Arguments,
     command: impl FnOnce(Config, Option<Stop>) -> Result<Result<Finish, node::Failure>, String>,
 ) -> Result<Result<Finish, node::Failure>, String> {
-    let config = arguments.config()?;
+    let mut config = arguments.config()?;
+    config.classes = arguments.classes()?;
     let stop = arguments.stop()?;
     command(config, stop)
 }

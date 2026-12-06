@@ -819,6 +819,7 @@ dependencies = [
  "pas-conformance-testbed",
  "pas-journal",
  "pas-lease",
+ "pas-migration",
  "pas-model",
  "pas-package",
  "pas-runtime-reference",

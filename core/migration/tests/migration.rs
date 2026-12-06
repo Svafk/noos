@@ -18,8 +18,8 @@ use pas_journal::store::{Index, Store};
 use pas_lease::request::Disposition;
 use pas_migration::accept::{self, Accepted};
 use pas_migration::reconcile::{self, Open};
-use pas_migration::{Absent, Decision, Suspended, decide, import, rebind, suspend};
-use pas_model::authority::Binding;
+use pas_migration::{Absent, Decision, Suspended, bound, decide, import, rebind, suspend};
+use pas_model::authority::{Binding, Quantity, ToolId, Unit};
 use pas_model::effect::EffectStatus;
 use pas_model::memory::ArtefactRef;
 use pas_model::{Digest, EffectClass, JournalSeq, State, Timestamp};
@@ -616,4 +616,61 @@ fn a_grant_is_carried_only_while_it_holds() {
     device[1].binding = Binding::Device;
     assert_eq!(rebind(&device, AT)[1].1, Disposition::Ended);
     assert_eq!(rebind(&device, AT)[0].1, Disposition::Carried);
+}
+
+#[test]
+fn n_priv_01_an_offer_bounds_a_carried_grant_and_never_widens_it() {
+    let grants = example_state(Point::AwaitingApproval).capabilities.grants;
+    let carried = grants
+        .iter()
+        .find(|grant| grant.limit.is_some() && grant.expires_at.is_some())
+        .unwrap()
+        .clone();
+    let limit = carried.limit.clone().unwrap();
+    let end = carried.expires_at.unwrap();
+
+    // No offer, or an offer equal to the grant: carried as it is.
+    assert_eq!(bound(&carried, None), carried);
+    assert_eq!(bound(&carried, Some(&carried)), carried);
+
+    // Wider in every dimension: nothing is gained.
+    let mut wider = carried.clone();
+    wider.tools.push(ToolId::new("erp.vendor.create"));
+    wider.limit.as_mut().unwrap().amount = limit.amount * 10;
+    wider.expires_at = None;
+    assert_eq!(bound(&carried, Some(&wider)), carried);
+    let mut no_limit = carried.clone();
+    no_limit.limit = None;
+    assert_eq!(bound(&carried, Some(&no_limit)), carried);
+
+    // Narrower in every dimension: narrowed to the offer.
+    let mut narrower = carried.clone();
+    narrower.tools.truncate(1);
+    narrower.limit.as_mut().unwrap().amount = limit.amount / 2;
+    narrower.expires_at = Some(Timestamp(end.0 - 1));
+    assert_eq!(bound(&carried, Some(&narrower)), narrower);
+
+    // Mixed: fewer tools, a higher limit and a later expiry. Only the tools
+    // narrow.
+    let mut mixed = carried.clone();
+    mixed.tools.truncate(1);
+    mixed.limit.as_mut().unwrap().amount = limit.amount * 2;
+    mixed.expires_at = Some(Timestamp(end.0 + 1));
+    let mut expected = carried.clone();
+    expected.tools.truncate(1);
+    assert_eq!(bound(&carried, Some(&mixed)), expected);
+
+    // A limit in another unit cannot be compared and leaves the carried one.
+    let mut other_unit = carried.clone();
+    other_unit.limit = Some(Quantity {
+        unit: Unit::Calls,
+        amount: 1,
+    });
+    assert_eq!(bound(&carried, Some(&other_unit)), carried);
+
+    // A grant without a limit or an expiry takes the offer's.
+    let mut open = carried.clone();
+    open.limit = None;
+    open.expires_at = None;
+    assert_eq!(bound(&open, Some(&carried)), carried);
 }

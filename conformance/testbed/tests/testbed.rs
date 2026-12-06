@@ -17,8 +17,10 @@ use pas_lease::authority::{Outcome, Refusal, State};
 use pas_lease::gateway::{CredentialRequest, GatewayId};
 use pas_lease::holder::Holder;
 use pas_lease::request::{self, Instance, Operation, Request};
+use pas_model::agent::PrincipalId;
+use pas_model::authority::{Binding, CredentialRef, Grant, GrantId, ToolId};
 use pas_model::effect::ToolCall;
-use pas_model::{AgentId, IdempotencyKey, Timestamp, Value, codec, decode_strict};
+use pas_model::{AgentId, IdempotencyKey, JournalSeq, Timestamp, Value, codec, decode_strict};
 
 const AGENT: AgentId = AgentId([0xa9; 32]);
 const INSTANCE: Instance = [0x51; 16];
@@ -327,6 +329,7 @@ fn calls_survive_the_wire() {
             step: 4,
             call: pas_model::Digest([7; 32]),
         },
+        Call::Offer("erp.requisition.write".into()),
         Call::Model {
             step: 3,
             facts: vec![0, 1, 24, 1 << 40],
@@ -338,6 +341,92 @@ fn calls_survive_the_wire() {
     ] {
         assert_eq!(Call::decode(&call.encode()).unwrap(), call);
     }
+    for reply in [Reply::Offered(None), Reply::Offered(Some(vec![8; 12]))] {
+        assert_eq!(round_trip(&reply), reply);
+    }
+}
+
+/// A lookup that cannot be answered fails once and then answers again.
+#[test]
+fn a_lookup_can_be_made_to_fail_once() {
+    let clock = Clock::new(1_000);
+    let mut testbed = testbed(&clock);
+    activated(&mut testbed);
+    let key = IdempotencyKey(*b"PR-1042/submit/1");
+    testbed.erp.fail_next_write(Fault::LoseReply);
+    erp(&mut testbed, key, 1, &call(SUBMIT, 480_000));
+
+    testbed.erp.fail_next_lookup();
+    assert_eq!(
+        round_trip(&testbed.handle(&Call::Lookup(key))),
+        Reply::Failed(Failure::Lost)
+    );
+    assert!(matches!(
+        testbed.handle(&Call::Lookup(key)),
+        Reply::Found(Some(_))
+    ));
+    assert_eq!(testbed.erp.lookups(), 2);
+}
+
+/// The environment answers what it offers under a capability, and keeps
+/// every question.
+#[test]
+fn the_environment_offers_a_grant_by_capability() {
+    let clock = Clock::new(1_000);
+    let grant = Grant {
+        id: GrantId(9),
+        capability: "erp.requisition.write".into(),
+        tools: vec![ToolId::new(SUBMIT)],
+        grantor: PrincipalId("user:issuer@example.org".into()),
+        granted_at: JournalSeq(0),
+        binding: Binding::Agent,
+        credential: CredentialRef {
+            issuer: "https://idp.example.org".into(),
+            handle: "offer/1".into(),
+        },
+        expires_at: None,
+        limit: None,
+        parent: None,
+        revoked_at: None,
+    };
+    let mut testbed = testbed(&clock);
+    testbed.erp = testbed.erp.clone().offer(grant.clone());
+
+    let Reply::Offered(Some(bytes)) =
+        round_trip(&testbed.handle(&Call::Offer("erp.requisition.write".into())))
+    else {
+        panic!("no offer");
+    };
+    assert_eq!(decode_strict::<Grant>(&bytes).unwrap(), grant);
+    assert_eq!(
+        testbed.handle(&Call::Offer("erp.read".into())),
+        Reply::Offered(None)
+    );
+    assert_eq!(testbed.erp.offered(), ["erp.requisition.write", "erp.read"]);
+}
+
+/// A fork is the same world with its own time and its own future.
+#[test]
+fn a_forked_testbed_goes_its_own_way() {
+    let clock = Clock::new(1_000);
+    let mut testbed = testbed(&clock);
+    activated(&mut testbed);
+    let mut fork = testbed.fork();
+    assert_eq!(fork.clock().now(), clock.now());
+    assert_eq!(
+        fork.authority.inspect(&AGENT),
+        testbed.authority.inspect(&AGENT)
+    );
+
+    fork.clock().advance(10);
+    assert_eq!(fork.clock().now().0, clock.now().0 + 10);
+    let key = IdempotencyKey(*b"PR-1042/submit/1");
+    assert!(matches!(
+        erp(&mut fork, key, 1, &call(SUBMIT, 480_000)),
+        Reply::Result(_)
+    ));
+    assert_eq!(fork.erp.writes_of(SUBMIT), 1);
+    assert_eq!(testbed.erp.writes_of(SUBMIT), 0);
 }
 
 /// The ERP makes a write once per key: the same call again returns the first
