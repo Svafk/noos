@@ -1,0 +1,17 @@
+[package]
+name = "pas-lease"
+description = "PAS lease authority: who holds an agent, handover, abort, takeover and fencing"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+pas-journal = { path = "../journal" }
+pas-model = { path = "../model", default-features = false }
+
+[dev-dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false }
+
+[lints]
+workspace = true

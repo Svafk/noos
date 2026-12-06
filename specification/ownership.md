@@ -87,7 +87,7 @@ operation = [0, instance, entry: bstr]          ; renew
           / [1, instance, entry: bstr, grants]   ; begin handover
           / [2, instance]                        ; activate
           / [3, instance]                        ; abort
-          / [4, instance, writer: key, deadline] ; take over
+          / [4, writer: key, deadline]           ; take over
           / [5, instance, fork]                  ; fork (section 8)
 
 instance = bstr .size 16
@@ -100,13 +100,18 @@ grants   = [* [grant-id: uint, disposition: 0 / 1 / 2 / 3]]
 A request is accepted only if all of the following hold, and otherwise it
 is refused and changes nothing:
 
-1. It verifies under `pas.lease.request.v0` against the key the operation
+1. Its `journal` names a registered agent and its `epoch` is equal to the
+   record's `epoch`. A request with another epoch is refused as stale,
+   whoever signed it, and the refusal names the current epoch: a former
+   holder learns that it was superseded.
+2. It verifies under `pas.lease.request.v0` against the key the operation
    requires (the sections below name it).
-2. Its `journal` names a registered agent and its `epoch` is equal to the
-   record's `epoch`.
-3. Its `at` is greater than the `at` of every request the authority has
-   accepted for the agent before. A request cannot be replayed, and an old
-   renewal cannot extend the lease of a holder that has gone.
+3. For an operation of the holder (renew, begin handover, fork), its `at`
+   is greater than the `at` of the holder's last accepted request; the
+   activation sets the first. A renewal cannot be replayed to extend the
+   lease of a holder that has gone. The other operations change the epoch
+   or the state they require, so a replay of them fails rule 1 or rule 4.
+   Clocks of different parties are never compared.
 4. The record is in the state the operation requires, compared with the
    expected `epoch`, `head` and `state` in one atomic step. A refused
    request does not advance the head, does not consume a handover, and
@@ -132,10 +137,14 @@ MUST stop on refusal.
 
 **Renew** (`[0, instance, entry]`), signed by the `writer`, in state
 `Active` with the same `instance`: `entry` is the last journal entry the
-holder has appended, signed by the `writer` in the record's `epoch`. If its
-`seq` is greater than that of `head`, or equal with the same hash, `head`
-becomes that entry and `expires` becomes `now + T`. Otherwise the renewal is
-refused.
+holder has appended, signed by the `writer` in the record's `epoch`. It is
+not a handover, which is reported by section 4.2; it may be the certified
+transfer by which the holder itself continues the journal. If its `seq` is
+greater than that of `head`, or equal with the same hash, `head` becomes
+that entry and `expires` becomes `now + T`. Otherwise the renewal is
+refused. The authority does not see the entries between its head and
+`entry`; it relies on the signature of the writer, the only party that can
+append in its epoch.
 
 The authority learns of the journal only through renewals and handovers.
 Entries appended after the last accepted renewal are known only to the
@@ -160,7 +169,9 @@ the destination verifies the package, then activates.
    `writer`, in state `Active` with the same `instance`: `entry` is that
    lease transfer. The record becomes `epoch: E + 1`, `writer: K'`, `head`:
    the transfer, `state: Pending { deadline, source }` with the source's
-   writer key and instance. `grants` accounts for every
+   writer key and instance, and `deadline` is `now` plus the authority's
+   handover window. The transfer MUST move to exactly `E + 1`. `grants`
+   accounts for every
    grant of the state: whether it is carried unchanged, narrowed, ended at
    the handover, or newly established at the destination. Moving the state
    does not by itself move authority; the account makes what moves
@@ -235,7 +246,7 @@ The authority MUST NOT issue a takeover certificate for a record in state
 
 ### 6.3 Forced takeover
 
-**Take over** (`[4, instance, writer, deadline]`), signed by the
+**Take over** (`[4, writer, deadline]`), signed by the
 `principal`, in state `Active` after `expires`, or in state `Pending` after
 `deadline`: the record becomes `epoch: epoch + 1`, `writer`: the named
 writer, `state: Pending { deadline, source: none }`, and the authority

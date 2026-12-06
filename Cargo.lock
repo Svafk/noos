@@ -845,6 +845,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pas-lease"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "pas-journal",
+ "pas-model",
+]
+
+[[package]]
 name = "pas-model"
 version = "0.0.0"
 dependencies = [
