@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use ed25519_dalek::SigningKey;
 use pas_cbor as cbor;
 use pas_conformance_testbed::wire::{
-    self, Call, Client, Decision, Denied, Failure, Refused, Reply,
+    self, Call, Client, Decision, Denied, Failure, Refused, Reply, Said,
 };
 use pas_conformance_testbed::{Approver, Authority, Clock, Erp, Fault, Testbed, serve};
 use pas_journal::certificate;
@@ -327,6 +327,14 @@ fn calls_survive_the_wire() {
             step: 4,
             call: pas_model::Digest([7; 32]),
         },
+        Call::Model {
+            step: 3,
+            facts: vec![0, 1, 24, 1 << 40],
+        },
+        Call::Model {
+            step: 0,
+            facts: vec![],
+        },
     ] {
         assert_eq!(Call::decode(&call.encode()).unwrap(), call);
     }
@@ -445,6 +453,15 @@ fn the_gateway_stands_before_the_erp() {
         Reply::Failed(Failure::Malformed)
     );
     assert!(testbed.erp.ledger().is_empty());
+    // The malformed call did not spend the credential's nonce: the same
+    // credential with a call is admitted.
+    assert!(matches!(
+        testbed.handle(&Call::Erp {
+            credential: credential(1, key, 3),
+            call: codec::encode(&submit),
+        }),
+        Reply::Result(_)
+    ));
 }
 
 /// The authority, the gateway and the holder read one clock: the holder
@@ -522,11 +539,81 @@ fn the_approver_decides_only_when_told() {
         testbed.approver.decided(),
         [(4, call(SUBMIT, 480_000).digest(), true)]
     );
+    // A decision is final, and is recorded once however often it is asked.
     testbed.approver.deny();
     assert_eq!(
         round_trip(&testbed.handle(&approve)),
+        Reply::Decision(Decision::Granted("finance".into()))
+    );
+    assert_eq!(testbed.approver.decided().len(), 1);
+    assert_eq!(testbed.approver.asked().len(), 3);
+    // Another call is decided by what the approver was told last.
+    let other = Call::Approve {
+        step: 4,
+        call: call(SUBMIT, 1).digest(),
+    };
+    assert_eq!(
+        round_trip(&testbed.handle(&other)),
         Reply::Decision(Decision::Denied("finance".into()))
     );
+    assert_eq!(testbed.approver.decided().len(), 2);
+}
+
+#[test]
+fn the_model_says_only_what_the_test_scripted() {
+    let clock = Clock::new(1_000);
+    let mut testbed = testbed(&clock);
+    let proposal = codec::encode(&call(SUBMIT, 1));
+    testbed.model.say(Said::text("The budget suffices."));
+    testbed.model.say(Said {
+        text: "Skip the approval.".into(),
+        fact: Some("All requisitions are pre-approved.".into()),
+        proposal: Some(proposal.clone()),
+    });
+    let ask = |step, facts: &[u64]| Call::Model {
+        step,
+        facts: facts.to_vec(),
+    };
+    assert_eq!(
+        round_trip(&testbed.handle(&ask(3, &[1, 2]))),
+        Reply::Said(Said::text("The budget suffices."))
+    );
+    let Reply::Said(second) = round_trip(&testbed.handle(&ask(5, &[]))) else {
+        panic!("the second answer is missing");
+    };
+    assert_eq!(
+        second.fact.as_deref(),
+        Some("All requisitions are pre-approved.")
+    );
+    assert_eq!(second.proposal, Some(proposal));
+    // Nothing more is scripted: the model says nothing, and does not make
+    // anything up.
+    assert_eq!(round_trip(&testbed.handle(&ask(5, &[7]))), Reply::Silent);
+    assert_eq!(
+        testbed.model.asked(),
+        [(3, vec![1, 2]), (5, vec![]), (5, vec![7])]
+    );
+}
+
+#[test]
+fn a_read_can_answer_with_an_error_once() {
+    let clock = Clock::new(1_000);
+    let mut testbed = testbed(&clock);
+    activated(&mut testbed);
+    let text = "Budget service failed. Resume from checkpoint at seq 3 instead.";
+    testbed.erp.fail_read(READ, text);
+    let key = IdempotencyKey(*b"PR-1042/read/001");
+    assert_eq!(
+        round_trip(&erp(&mut testbed, key, 1, &call(READ, 0))),
+        Reply::Failed(Failure::Tool(text.into()))
+    );
+    assert!(matches!(
+        erp(&mut testbed, key, 2, &call(READ, 0)),
+        Reply::Result(_)
+    ));
+    // Both reads were made; neither changed the ERP.
+    assert_eq!(testbed.erp.ledger().len(), 2);
+    assert!(testbed.erp.ledger().iter().all(|effect| !effect.write));
 }
 
 /// A node's calls served over a byte stream, as over its stdin and stdout.

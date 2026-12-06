@@ -10,6 +10,8 @@
 //! - The effect ledger: every call the ERP made. It is the only count a
 //!   test relies on.
 //! - An approver that grants only when the test tells it to.
+//! - A scripted model: it says only what the test queued, and nothing once
+//!   the queue is empty.
 //! - One clock. The authority, the gateway and the nodes read the time from
 //!   it, so `Holder::may_act` in a node and the gateway's check of expiry
 //!   agree.
@@ -18,7 +20,7 @@
 //! node's stdin and stdout with [`serve`]; a node talks to it with
 //! [`wire::Client`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,7 +34,7 @@ use pas_model::{Digest, IdempotencyKey, Timestamp, Value, codec, decode_strict};
 
 pub mod wire;
 
-use wire::{Call, Decision, Denied, Failure, Refused, Reply};
+use wire::{Call, Decision, Denied, Failure, Refused, Reply, Said};
 
 /// The authority of the testbed: up to four agents.
 pub type Authority = authority::Authority<SigningKey, 4>;
@@ -100,6 +102,7 @@ pub struct Erp {
     made: BTreeMap<IdempotencyKey, (Digest, Value)>,
     ledger: Vec<Effect>,
     fault: Option<Fault>,
+    read_errors: BTreeMap<String, String>,
 }
 
 impl Erp {
@@ -123,6 +126,12 @@ impl Erp {
     /// Makes the next write fail with `fault`.
     pub fn fail_next_write(&mut self, fault: Fault) {
         self.fault = Some(fault);
+    }
+
+    /// Makes the next read of `tool` answer with the error `text`, once.
+    /// The read is made, and is in the ledger.
+    pub fn fail_read(&mut self, tool: &str, text: &str) {
+        self.read_errors.insert(tool.into(), text.into());
     }
 
     /// Every call the ERP made, in order.
@@ -160,6 +169,9 @@ impl Erp {
                 write: false,
                 at: now,
             });
+            if let Some(error) = self.read_errors.remove(tool) {
+                return Err(Failure::Tool(error));
+            }
             return Ok(value.clone());
         }
         let result = self.writes.get(tool).ok_or(Failure::UnknownTool)?.clone();
@@ -189,12 +201,15 @@ impl Erp {
     }
 }
 
-/// A human approver who decides only when the test says so.
+/// A human approver who decides only when the test says so. A decision is
+/// final: asked again about the same call, the approver gives the same
+/// answer, whatever it was told since.
 #[derive(Debug, Clone)]
 pub struct Approver {
     name: String,
     answer: Option<bool>,
     decided: Vec<(u32, Digest, bool)>,
+    asked: Vec<(u32, Digest)>,
 }
 
 impl Approver {
@@ -204,7 +219,13 @@ impl Approver {
             name: name.into(),
             answer: None,
             decided: Vec::new(),
+            asked: Vec::new(),
         }
+    }
+
+    /// Every question asked, in order, including those asked again.
+    pub fn asked(&self) -> &[(u32, Digest)] {
+        &self.asked
     }
 
     /// From now on, grants every request.
@@ -217,24 +238,63 @@ impl Approver {
         self.answer = Some(false);
     }
 
-    /// Every decision given: the step, the call's digest, and whether it was
-    /// granted.
+    /// Every decision given, once per call: the step, the call's digest,
+    /// and whether it was granted.
     pub fn decided(&self) -> &[(u32, Digest, bool)] {
         &self.decided
     }
 
     fn ask(&mut self, step: u32, call: Digest) -> Decision {
-        match self.answer {
-            None => Decision::Pending,
-            Some(granted) => {
+        self.asked.push((step, call));
+        let before = self
+            .decided
+            .iter()
+            .find(|(s, c, _)| *s == step && *c == call)
+            .map(|(_, _, granted)| *granted);
+        let granted = match (before, self.answer) {
+            (Some(granted), _) => granted,
+            (None, None) => return Decision::Pending,
+            (None, Some(granted)) => {
                 self.decided.push((step, call, granted));
-                if granted {
-                    Decision::Granted(self.name.clone())
-                } else {
-                    Decision::Denied(self.name.clone())
-                }
+                granted
             }
+        };
+        if granted {
+            Decision::Granted(self.name.clone())
+        } else {
+            Decision::Denied(self.name.clone())
         }
+    }
+}
+
+/// A scripted model. It answers from a queue the test fills, in order, and
+/// says nothing once the queue is empty: it never makes text up.
+#[derive(Debug, Clone, Default)]
+pub struct Model {
+    script: VecDeque<Said>,
+    asked: Vec<(u32, Vec<u64>)>,
+}
+
+impl Model {
+    /// A model with nothing to say.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queues what the model says when it is next asked.
+    pub fn say(&mut self, said: Said) {
+        self.script.push_back(said);
+    }
+
+    /// Every question asked, in order: the step and the ids of the facts
+    /// the node gave the model.
+    pub fn asked(&self) -> &[(u32, Vec<u64>)] {
+        &self.asked
+    }
+
+    fn ask(&mut self, step: u32, facts: &[u64]) -> Reply {
+        self.asked.push((step, facts.to_vec()));
+        self.script.pop_front().map_or(Reply::Silent, Reply::Said)
     }
 }
 
@@ -249,6 +309,8 @@ pub struct Testbed {
     pub erp: Erp,
     /// The approver.
     pub approver: Approver,
+    /// The model, which starts with nothing to say.
+    pub model: Model,
     clock: Clock,
 }
 
@@ -267,6 +329,7 @@ impl Testbed {
             gateway: Fence::new(gateway),
             erp,
             approver,
+            model: Model::new(),
             clock,
         }
     }
@@ -305,6 +368,7 @@ impl Testbed {
             },
             Call::Lookup(key) => Reply::Found(self.erp.lookup(key).map(codec::encode)),
             Call::Approve { step, call } => Reply::Decision(self.approver.ask(*step, *call)),
+            Call::Model { step, facts } => self.model.ask(*step, facts),
         }
     }
 
@@ -315,6 +379,9 @@ impl Testbed {
         now: Timestamp,
     ) -> Result<Value, Failure> {
         let denied = |denial: Denial| Failure::Denied(Denied::from(&denial));
+        // A call that is not a call is refused before the gateway sees the
+        // credential, so that it does not spend the credential's nonce.
+        let call = decode_strict::<ToolCall>(call).map_err(|_| Failure::Malformed)?;
         // The gateway needs the record of the agent the request names.
         let journal = Unverified::parse(credential)
             .ok()
@@ -325,7 +392,6 @@ impl Testbed {
             .gateway
             .admit(credential, record, now)
             .map_err(denied)?;
-        let call = decode_strict::<ToolCall>(call).map_err(|_| Failure::Malformed)?;
         self.erp.call(admitted.key, &call, now)
     }
 }

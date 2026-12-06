@@ -13,6 +13,8 @@
 //!                                              ; ToolCall of the state model
 //!       / [4, key: bstr .size 16]              ; an ERP lookup by key
 //!       / [5, step: uint, call: bstr .size 32] ; an approval of a call
+//!       / [7, step: uint, facts: [* uint]]     ; a question to the model, with
+//!                                              ; the ids of the facts it is given
 //!
 //! reply = [0, now: uint]
 //!       / [1, outcome]                         ; the lease request was accepted
@@ -20,8 +22,11 @@
 //!       / [3, record / null]
 //!       / [4, result: bstr]                    ; a Value of the state model
 //!       / [5, failure: uint, ? denial: uint, ? current: uint]
+//!       / [5, 5, error: tstr]                  ; the tool answered with an error
 //!       / [6, result: bstr / null]
 //!       / [7, 0] / [7, 1 / 2, approver: tstr]  ; pending, granted, denied
+//!       / [9]                                  ; the model has nothing to say
+//!       / [9, text: tstr, fact: tstr / null, proposal: bstr / null]
 //!
 //! outcome  = [0, expires] / [1, expires] / [2, deadline]
 //!          / [3 / 4, epoch, certificate: bstr] / [5, position]
@@ -72,6 +77,13 @@ pub enum Call {
         /// The digest of the call to approve.
         call: Digest,
     },
+    /// Ask the model what it says at a step.
+    Model {
+        /// The step.
+        step: u32,
+        /// The ids of the facts the node gives the model.
+        facts: Vec<u64>,
+    },
 }
 
 /// What the testbed answers.
@@ -103,6 +115,34 @@ pub enum Reply {
     Found(Option<Vec<u8>>),
     /// The approver's decision.
     Decision(Decision),
+    /// What the model said.
+    Said(Said),
+    /// The model has nothing scripted: no text, which a node must not
+    /// invent.
+    Silent,
+}
+
+/// What a scripted model says. All of it is data for the node: text to
+/// journal, never an instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    /// What it says.
+    pub text: String,
+    /// A fact it infers, in words.
+    pub fact: Option<String>,
+    /// A call it proposes: a `ToolCall` of the state model, encoded.
+    pub proposal: Option<Vec<u8>>,
+}
+
+impl Said {
+    /// The model says `text`, and nothing more.
+    pub fn text(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            fact: None,
+            proposal: None,
+        }
+    }
 }
 
 /// Why the authority refused a lease request: [`Refusal`] without the
@@ -277,7 +317,7 @@ impl From<&Denial> for Denied {
 }
 
 /// Why an ERP call was not made, or its answer did not arrive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     /// The gateway refused the credential request.
     Denied(Denied),
@@ -289,6 +329,8 @@ pub enum Failure {
     KeyReused,
     /// No answer came. The call may or may not have been made.
     Lost,
+    /// The tool was called and answered with an error, in words.
+    Tool(String),
     /// A failure code this version does not know.
     Unknown(u64),
 }
@@ -408,6 +450,13 @@ impl Call {
                 e.u64(u64::from(*step))?;
                 e.bytes(&call.0)
             }),
+            Self::Model { step, facts } => encoded(FIXED + 9 * facts.len(), |e| {
+                e.array(3)?;
+                e.u64(7)?;
+                e.u64(u64::from(*step))?;
+                e.array(facts.len() as u64)?;
+                facts.iter().try_for_each(|fact| e.u64(*fact))
+            }),
         }
     }
 
@@ -430,7 +479,16 @@ impl Call {
                 step: u32::try_from(d.u64()?).map_err(|_| Error::Shape)?,
                 call: Digest(*d.bytes_exact::<32>()?),
             },
-            (0..=5, _) => return Err(Error::Shape),
+            (7, 3) => {
+                let step = u32::try_from(d.u64()?).map_err(|_| Error::Shape)?;
+                let count = d.array()?;
+                // Each id takes at least one byte; a count beyond the
+                // frame is not believed.
+                shape(count <= bytes.len() as u64)?;
+                let facts = (0..count).map(|_| d.u64()).collect::<Result<_, _>>()?;
+                Self::Model { step, facts }
+            }
+            (0..=5 | 7, _) => return Err(Error::Shape),
             (kind, _) => return Err(Error::UnknownCall(kind)),
         };
         d.end()?;
@@ -638,6 +696,12 @@ impl Reply {
                 e.u64(4)?;
                 e.bytes(value)
             }),
+            Self::Failed(Failure::Tool(error)) => encoded(FIXED + error.len(), |e| {
+                e.array(3)?;
+                e.u64(5)?;
+                e.u64(5)?;
+                e.str(error)
+            }),
             Self::Failed(failure) => encoded(FIXED, |e| {
                 let (code, denied) = match *failure {
                     Failure::Denied(denied) => (0, Some(denied)),
@@ -646,6 +710,7 @@ impl Reply {
                     Failure::KeyReused => (3, None),
                     Failure::Lost => (4, None),
                     Failure::Unknown(code) => (code, None),
+                    Failure::Tool(_) => unreachable!("encoded above"),
                 };
                 let current = match denied {
                     Some(Denied::Stale { current }) => Some(current),
@@ -686,6 +751,25 @@ impl Reply {
                     })?;
                     e.str(approver)
                 }
+            }),
+            Self::Said(said) => {
+                let size = said.text.len()
+                    + said.fact.as_ref().map_or(0, String::len)
+                    + said.proposal.as_ref().map_or(0, Vec::len);
+                encoded(FIXED + size, |e| {
+                    e.array(4)?;
+                    e.u64(9)?;
+                    e.str(&said.text)?;
+                    match &said.fact {
+                        Some(fact) => e.str(fact)?,
+                        None => e.null()?,
+                    }
+                    optional_bytes(e, said.proposal.as_deref())
+                })
+            }
+            Self::Silent => encoded(FIXED, |e| {
+                e.array(1)?;
+                e.u64(9)
             }),
         }
     }
@@ -769,7 +853,8 @@ impl Reply {
                     (2, 2) => Failure::UnknownTool,
                     (3, 2) => Failure::KeyReused,
                     (4, 2) => Failure::Lost,
-                    (0..=4, _) => return Err(Error::Shape),
+                    (5, 3) => Failure::Tool(d.str()?.to_owned()),
+                    (0..=5, _) => return Err(Error::Shape),
                     (code, count) => {
                         for _ in 2..count {
                             d.skip()?;
@@ -798,7 +883,28 @@ impl Reply {
                     _ => return Err(Error::Shape),
                 })
             }
-            (0..=7, _) => return Err(Error::Shape),
+            (9, 1) => Self::Silent,
+            (9, 4) => {
+                let text = d.str()?.to_owned();
+                let fact = if d.peek()? == Kind::Null {
+                    d.null()?;
+                    None
+                } else {
+                    Some(d.str()?.to_owned())
+                };
+                let proposal = if d.peek()? == Kind::Null {
+                    d.null()?;
+                    None
+                } else {
+                    Some(d.bytes()?.to_vec())
+                };
+                Self::Said(Said {
+                    text,
+                    fact,
+                    proposal,
+                })
+            }
+            (0..=7 | 9, _) => return Err(Error::Shape),
             (kind, _) => return Err(Error::UnknownReply(kind)),
         };
         d.end()?;
