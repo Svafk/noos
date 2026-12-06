@@ -172,8 +172,8 @@ risky effect that was attempted.
 ### 4.2 Handover
 
 A voluntary handover moves the lease to a destination whose writer key is
-`K'`, in the sequence of the migration protocol: the source fences itself,
-the destination verifies the package, then activates.
+`K'`, in the sequence of the migration protocol (PAS-0003, section 3): the
+source fences itself, the destination verifies the package, then activates.
 
 1. **Fence.** The holder appends a lease transfer entry naming `K'` and the
    epoch `E + 1`, where `E` is the current epoch. From this entry on, the
@@ -413,8 +413,9 @@ not package an earlier point of the journal.
   takeover whose new holder first records results for the open intents.
   That such a holder can always do so is not shown.
 - A result of an attempt that a retry replaced cannot be recorded
-  (`journal.md`, section 5.4). Where such a late result is kept, which
-  matters for compensable effects, is left to the migration protocol.
+  (`journal.md`, section 5.4). Reconciling an idempotent effect does not
+  need it (PAS-0003, section 6). Where such a late result is kept, which
+  matters for compensable effects, is still open (PAS-0003, section 9).
 - The fork request registers the identity; the check of the fork's grants
   is a separate step against the parent's verified state. Carrying the
   fork's grants, or their digest, in the request would let the authority
@@ -425,7 +426,9 @@ not package an earlier point of the journal.
   holder's storage. Keeping the entries at the authority, so that a
   takeover can always be completed, is for the distributed authority.
 - The account of grants in a handover is checked only for its form; the
-  authority does not keep it or compare it with the state.
+  authority does not keep it or compare it with the state. How the source
+  and the destination each decide the disposition of a grant is PAS-0003,
+  section 5; the destination cannot yet compare the two.
 - A gateway that keeps nonces per epoch refuses every request of a holder
   that has used up its capacity until the epoch changes. A real gateway
   would bound the nonces it keeps by time: a timestamp in the request,

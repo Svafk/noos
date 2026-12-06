@@ -12,7 +12,7 @@ PAS specification drafts and recorded decisions.
 | `PAS-0001.md` | State model | Draft, schema version 1 |
 | `pas-0001.cddl` | CDDL of the state model | Draft, schema version 1 |
 | `PAS-0002.md` | Package format | Draft, format version 0 |
-| `PAS-0003.md` | Migration protocol | Planned |
+| `PAS-0003.md` | Migration: sequence, acceptance, grants, reconciliation, failure | Draft, version 0 |
 | `PAS-0004.md` | Conformance | Planned |
 
 Documents in this directory are written in English. Drafts grow together with

@@ -64,7 +64,7 @@ The repository is a Rust workspace. Any directory under `core/`, `storage/`,
 
 | Path | Content | State |
 | --- | --- | --- |
-| `specification/` | PAS specification drafts and recorded decisions | Scope statement (`scope.md`), decisions (`decisions.md`), and drafts of the journal with test vectors (`journal.md`), the state model (`PAS-0001.md`), the package format (`PAS-0002.md`) and ownership (`ownership.md`) |
+| `specification/` | PAS specification drafts and recorded decisions | Scope statement (`scope.md`), decisions (`decisions.md`), and drafts of the journal with test vectors (`journal.md`), the state model (`PAS-0001.md`), the package format (`PAS-0002.md`), migration (`PAS-0003.md`) and ownership (`ownership.md`) |
 | `core/` | Reference implementation in Rust (`no_std`-compatible core) | `core/cbor` (`pas-cbor`): deterministic CBOR codec; `core/journal` (`pas-journal`): signed, hash-linked journal and storage trait; `core/model` (`pas-model`): state model; `core/package` (`pas-package`): packer and verifier; `core/lease` (`pas-lease`): lease authority, fencing and fork |
 | `storage/` | Storage adapters for the journal | `storage/stoolap` (`pas-storage-stoolap`), shared tests in `storage/testkit` |
 | `adapters/` | Runtime adapters, one crate per agent runtime | `adapters/reference` (`pas-runtime-reference`, binary `pas-node`): reference runtime that migrates the procurement agent between two processes |
