@@ -426,6 +426,7 @@ dependencies = [
  "cddl-cat",
  "ed25519-dalek",
  "pas-journal",
+ "pas-migration",
  "pas-model",
  "pas-package",
 ]
@@ -822,6 +823,20 @@ dependencies = [
  "pas-journal",
  "pas-lease",
  "pas-model",
+]
+
+[[package]]
+name = "pas-migration"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "enterprise-procurement",
+ "hpke",
+ "pas-journal",
+ "pas-lease",
+ "pas-model",
+ "pas-package",
+ "sha2 0.11.3",
 ]
 
 [[package]]

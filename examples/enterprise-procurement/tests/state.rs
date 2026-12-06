@@ -98,7 +98,9 @@ fn an_unfinished_submission_is_reconciled_before_anything_else() {
         next_action(&state),
         Next::Reconcile {
             key: SUBMIT_KEY,
-            retry: true
+            decision: pas_migration::Decision::LookUp {
+                if_absent: pas_migration::Absent::Resend
+            }
         }
     );
 }

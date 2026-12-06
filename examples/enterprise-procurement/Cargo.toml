@@ -11,6 +11,8 @@ pas-model = { path = "../../core/model" }
 pas-journal = { path = "../../core/journal" }
 # Decodes the content of verified journal entries.
 pas-package = { path = "../../core/package" }
+# The reconcile decision of PAS-0003, which `next_action` returns.
+pas-migration = { path = "../../core/migration" }
 # Only for the key that signs the journal of the scenario.
 ed25519-dalek = { version = "3.0.0", default-features = false }
 

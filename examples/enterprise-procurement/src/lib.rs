@@ -750,13 +750,12 @@ pub fn journal(point: Point) -> Vec<Entry> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Next {
     /// Find out what became of an effect that has no recorded result, before
-    /// anything else. `retry` says whether the call may be repeated under
-    /// its key if it turns out not to have happened.
+    /// anything else, as PAS-0003 decides it for the effect's class.
     Reconcile {
         /// The effect's idempotency key.
         key: IdempotencyKey,
-        /// Whether the effect's class allows a retry without a human.
-        retry: bool,
+        /// What to do with it.
+        decision: pas_migration::Decision,
     },
     /// Ask the approver to approve the call of a step.
     RequestApproval {
@@ -796,10 +795,13 @@ pub fn next_action(state: &State) -> Next {
         .iter()
         .find(|effect| effect.status.is_open())
     {
-        return match open.status {
-            EffectStatus::Intended => Next::Reconcile {
+        return match (
+            &open.status,
+            pas_migration::decide(open.class, &open.status),
+        ) {
+            (EffectStatus::Intended, Some(decision)) => Next::Reconcile {
                 key: open.key,
-                retry: open.class.retryable(),
+                decision,
             },
             _ => Next::Stop,
         };
