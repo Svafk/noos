@@ -7,8 +7,9 @@ run on.
 Its first work item is **Portable Agent State (PAS)**, a migration contract
 for AI agents.
 
-> Status: early design. Nothing in this repository has been validated by a
-> prototype yet, and no stability is promised.
+> Status: early design. The journal, the state model, the package and the
+> lease are drafts with a reference implementation and tests. A migration
+> between two runtimes has not been run yet, and no stability is promised.
 
 ## Portable Agent State
 
@@ -63,11 +64,11 @@ The repository is a Rust workspace. Any directory under `core/`, `storage/`,
 
 | Path | Content | State |
 | --- | --- | --- |
-| `specification/` | PAS specification drafts and recorded decisions | Scope statement (`scope.md`), decisions (`decisions.md`), journal draft with test vectors (`journal.md`), state model draft (`PAS-0001.md`) |
-| `core/` | Reference implementation in Rust (`no_std`-compatible core) | `core/cbor` (`pas-cbor`): deterministic CBOR codec; `core/journal` (`pas-journal`): signed, hash-linked journal and storage trait; `core/model` (`pas-model`): state model; `core/package` (`pas-package`): package |
+| `specification/` | PAS specification drafts and recorded decisions | Scope statement (`scope.md`), decisions (`decisions.md`), and drafts of the journal with test vectors (`journal.md`), the state model (`PAS-0001.md`), the package format (`PAS-0002.md`) and ownership (`ownership.md`) |
+| `core/` | Reference implementation in Rust (`no_std`-compatible core) | `core/cbor` (`pas-cbor`): deterministic CBOR codec; `core/journal` (`pas-journal`): signed, hash-linked journal and storage trait; `core/model` (`pas-model`): state model; `core/package` (`pas-package`): packer and verifier; `core/lease` (`pas-lease`): lease authority, fencing and fork |
 | `storage/` | Storage adapters for the journal | `storage/stoolap` (`pas-storage-stoolap`), shared tests in `storage/testkit` |
 | `adapters/` | Runtime adapters, one crate per agent runtime | Empty |
-| `conformance/` | Conformance and negative test suite | Negative case catalogue (`catalog.md`); `conformance/journal` (`pas-conformance-journal`): the thirteen journal cases that can run today |
+| `conformance/` | Conformance and negative test suite | Negative case catalogue (`catalog.md`) of 74 cases, 45 of which run today: 15 in `conformance/journal` (`pas-conformance-journal`) and 30 beside the package and lease crates. The other 29 wait for an end-to-end migration |
 | `benchmarks/` | Reproducible measurements | Stoolap spike (`stoolap-spike.md`), storage scale measurement (`storage-scale.md`), torn copy of a journal store (`storage-torn-copy.md`) |
 | `examples/` | Worked scenarios | `examples/enterprise-procurement`: state of a purchase requisition at its migration points |
 | `research/` | Prior-art comparison | Prior-art matrix (`prior-art-matrix.md`) |
@@ -88,7 +89,7 @@ CI also builds every crate under `core/` for a bare-metal target
 The workspace warns on undocumented public items and the check treats
 warnings as errors, so every public item needs a doc comment.
 
-The planned Stoolap storage adapter sets the lower bound on the toolchain:
+The Stoolap storage adapter sets the lower bound on the toolchain:
 Stoolap 0.5.1 as published on crates.io declares `rust-version = "1.88"`, and
 its `main` branch declares 1.89 (both read on 2026-12-04). The pinned
 toolchain satisfies both. The workspace does not declare a minimum supported
@@ -98,8 +99,8 @@ Rust version of its own yet.
 
 PAS builds on a long line of work on agent mobility, durable execution,
 capability systems and checkpointing, and on recent proposals for agent state
-interchange. A comparison with existing work will be published under
-`research/`.
+interchange. [`research/prior-art-matrix.md`](research/prior-art-matrix.md)
+compares nineteen existing works with the clauses of the migration contract.
 
 ## License
 
