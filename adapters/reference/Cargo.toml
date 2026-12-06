@@ -1,0 +1,29 @@
+[package]
+name = "pas-runtime-reference"
+description = "PAS reference runtime: runs the procurement scenario and migrates it between two processes"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pas-node"
+path = "src/main.rs"
+
+[dependencies]
+enterprise-procurement = { path = "../../examples/enterprise-procurement" }
+pas-conformance-testbed = { path = "../../conformance/testbed" }
+pas-journal = { path = "../../core/journal" }
+pas-lease = { path = "../../core/lease" }
+pas-migration = { path = "../../core/migration" }
+pas-model = { path = "../../core/model" }
+pas-package = { path = "../../core/package" }
+pas-storage-stoolap = { path = "../../storage/stoolap" }
+ed25519-dalek = { version = "3.0.0", default-features = false }
+# The package identifier and the HPKE ephemeral key need fresh randomness.
+getrandom = "0.4.3"
+hpke = { version = "0.15.2", default-features = false, features = ["alloc", "x25519"] }
+sha2 = { version = "0.11.3", default-features = false }
+
+[lints]
+workspace = true

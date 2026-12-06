@@ -1,0 +1,411 @@
+//! The procurement agent: what it is deployed with, what the scripted model
+//! says, and how each journal entry changes its state.
+//!
+//! The runtime builds the state itself, entry by entry, from typed fields.
+//! It does not copy the example's states: those are what the state should
+//! be at each migration point, and a test compares the two.
+//!
+//! Three things come from the example instead of from a model or a person:
+//!
+//! - the deployment: entries 0 to 6 (schema, instruction, request,
+//!   constraints, grants, the provided fact) and the state that reflects
+//!   them, with the plan not yet started;
+//! - the calls the plan makes, one per step;
+//! - what the model says after the budget check, and the text of the
+//!   approval request and of the approver's answer.
+
+use enterprise_procurement::{Entry, Point, journal, state};
+use pas_model::authority::{Quantity, Unit};
+use pas_model::effect::{Effect, EffectStatus, Message, Part, Role, ToolCall};
+use pas_model::memory::{ArtefactRef, Disposition, Fact, Handle, HandleKind, Observation, Source};
+use pas_model::task::{
+    Action, Approval, ApprovalId, Decision, GoalStatus, Rule, StepId, StepStatus,
+};
+use pas_model::{EffectClass, IdempotencyKey, JournalSeq, State, Timestamp, Value};
+
+use crate::keys::{PDF, sha256};
+
+/// The entry of the scenario's journal after which the model speaks.
+const ASSESSMENT: usize = 11;
+/// The fact the model infers.
+const INFERRED_FACT: usize = 12;
+/// The approval request.
+const APPROVAL_REQUEST: usize = 13;
+/// The approver's answer.
+const APPROVAL_ANSWER: usize = 14;
+
+/// How long a budget reading holds, in milliseconds: one day.
+pub const BUDGET_FRESH_FOR: u64 = 86_400_000;
+
+/// The service the ERP tools reach.
+const ERP: &str = "erp.example.org";
+
+/// The entries the agent is deployed with, from the first: the entry with
+/// sequence number *n* is at index *n*.
+pub fn deployment_entries() -> Vec<Entry> {
+    let mut entries = journal(Point::Completed);
+    entries.truncate(7);
+    entries
+}
+
+/// The state after [`deployment_entries`]: the plan is not started, no
+/// effect is made, the world holds only the requisition's document.
+pub fn deployment_state() -> State {
+    let mut state = state(Point::BeforeApproval);
+    state.as_of = JournalSeq(6);
+    for step in &mut state.execution.plan {
+        step.status = StepStatus::Pending;
+    }
+    state.execution.cursor = state.execution.plan.first().map(|step| step.id);
+    state.execution.approvals.clear();
+    state.memory.facts.truncate(1);
+    for derived in &mut state.memory.derived {
+        derived.as_of = JournalSeq(6);
+    }
+    state.world.observations.clear();
+    state.world.handles.clear();
+    state.world.artefacts = vec![ArtefactRef {
+        digest: sha256(PDF),
+        media_type: "application/pdf".into(),
+        size: PDF.len() as u64,
+        name: Some("PR-1042.pdf".into()),
+    }];
+    state.transactions.effects.clear();
+    state
+}
+
+/// The call the plan makes at `step`: its key, its class and the call.
+pub fn call_for(step: StepId) -> Option<(IdempotencyKey, EffectClass, ToolCall)> {
+    journal(Point::Completed)
+        .into_iter()
+        .find_map(|entry| match entry {
+            Entry::Intent { key, class, call } if call.step == Some(step) => {
+                Some((key, class, call))
+            }
+            _ => None,
+        })
+}
+
+fn message(index: usize) -> Message {
+    match journal(Point::Completed).swap_remove(index) {
+        Entry::Message(message) => message,
+        _ => unreachable!("entry {index} of the scenario is a message"),
+    }
+}
+
+/// What the scripted model says after the budget check: its assessment,
+/// and the fact it infers, before the runtime stamps it.
+pub fn assessment() -> (Message, Fact) {
+    let fact = match journal(Point::Completed).swap_remove(INFERRED_FACT) {
+        Entry::Fact(fact) => fact,
+        _ => unreachable!("entry {INFERRED_FACT} of the scenario is a fact"),
+    };
+    (message(ASSESSMENT), fact)
+}
+
+/// The agent's request for approval.
+pub fn approval_request() -> Message {
+    message(APPROVAL_REQUEST)
+}
+
+/// The approver's answer, from the approver the testbed named.
+pub fn approval_answer(approver: &str) -> Message {
+    let mut answer = message(APPROVAL_ANSWER);
+    answer.role = Role::Principal;
+    answer.from = Some(pas_model::agent::PrincipalId::new(approver));
+    answer
+}
+
+/// The record a destination writes first: which package it accepted
+/// (PAS-0003, step 11).
+pub fn acceptance(package: &[u8; 16]) -> Message {
+    let mut text = String::from("Accepted migration package ");
+    for byte in package {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text.push('.');
+    Message {
+        role: Role::Agent,
+        from: None,
+        parts: vec![Part::Text(text)],
+    }
+}
+
+/// The cost a call commits: its `total_minor_units` in its `currency`.
+fn cost_of(call: &ToolCall) -> Option<Quantity> {
+    let currency = call.args.get("currency")?.as_text()?;
+    let amount = call.args.get("total_minor_units")?.as_int()?;
+    Some(Quantity {
+        unit: Unit::Currency {
+            code: currency.into(),
+        },
+        amount: u64::try_from(amount).ok()?,
+    })
+}
+
+/// The entry at `seq` is one the state does not read: it only moves on.
+pub fn on_entry(state: &mut State, seq: u64) {
+    state.as_of = JournalSeq(seq);
+}
+
+/// The intent at `seq` to make `call` under `key`.
+pub fn on_intent(
+    state: &mut State,
+    seq: u64,
+    key: IdempotencyKey,
+    class: EffectClass,
+    call: &ToolCall,
+) {
+    on_entry(state, seq);
+    state.transactions.effects.push(Effect {
+        key,
+        tool: call.tool.clone(),
+        class,
+        call: call.digest(),
+        intent_at: JournalSeq(seq),
+        status: EffectStatus::Intended,
+        step: call.step,
+        grant: call.grant,
+        cost: cost_of(call),
+    });
+    if let Some(step) = call.step {
+        if let Some(planned) = state.execution.plan.iter_mut().find(|s| s.id == step) {
+            planned.status = StepStatus::Started { effect: key };
+        }
+        // The approval this call was approved under is used up.
+        if let Some(approval) = state.execution.approvals.iter_mut().find(|approval| {
+            approval.step == step
+                && approval.used_by.is_none()
+                && approval.call.digest() == call.digest()
+        }) {
+            approval.used_by = Some(key);
+        }
+    }
+    move_cursor(state);
+}
+
+/// The result at `seq` of the effect under `key`: the tool returned
+/// `value`, observed at `now`.
+pub fn on_result(state: &mut State, seq: u64, key: IdempotencyKey, value: &Value, now: Timestamp) {
+    on_entry(state, seq);
+    let Some(effect) = state
+        .transactions
+        .effects
+        .iter_mut()
+        .rev()
+        .find(|effect| effect.key == key)
+    else {
+        return;
+    };
+    effect.status = EffectStatus::Confirmed {
+        at: JournalSeq(seq),
+    };
+    let (tool, step, cost) = (effect.tool.clone(), effect.step, effect.cost.clone());
+    if let Some(step) = step
+        && let Some(planned) = state.execution.plan.iter_mut().find(|s| s.id == step)
+    {
+        planned.status = StepStatus::Done {
+            at: JournalSeq(seq),
+        };
+    }
+    let call = step.and_then(call_for).map(|(_, _, call)| call);
+    let argument = |name: &str| {
+        call.as_ref()
+            .and_then(|call| call.args.get(name))
+            .and_then(Value::as_text)
+            .map(String::from)
+    };
+    match tool.0.as_str() {
+        "erp.requisition.read" => {
+            if let Some(requisition) = argument("requisition") {
+                observe(
+                    state,
+                    format!("erp:requisition/{requisition}"),
+                    value,
+                    seq,
+                    now,
+                    None,
+                );
+                state.world.handles.push(Handle {
+                    service: ERP.into(),
+                    kind: HandleKind::Record,
+                    id: requisition,
+                    result: JournalSeq(seq),
+                    disposition: Disposition::Carried,
+                });
+            }
+        }
+        "erp.budget.read" => {
+            let centre = state
+                .world
+                .observations
+                .iter()
+                .find(|observation| observation.subject.starts_with("erp:requisition/"))
+                .and_then(|observation| observation.value.get("cost_centre"))
+                .and_then(Value::as_text)
+                .map(String::from);
+            if let Some(centre) = centre {
+                observe(
+                    state,
+                    format!("erp:cost-centre/{centre}/available"),
+                    value,
+                    seq,
+                    now,
+                    Some(Timestamp(now.0.saturating_add(BUDGET_FRESH_FOR))),
+                );
+            }
+        }
+        "erp.requisition.submit" => {
+            if let Some(number) = value.get("erp_number").and_then(Value::as_text) {
+                state.world.handles.push(Handle {
+                    service: ERP.into(),
+                    kind: HandleKind::Record,
+                    id: number.into(),
+                    result: JournalSeq(seq),
+                    disposition: Disposition::Carried,
+                });
+            }
+            if let Some(cost) = cost
+                && let Some(budget) = state
+                    .resources
+                    .budgets
+                    .iter_mut()
+                    .find(|budget| budget.limit.unit == cost.unit)
+            {
+                budget.consumed = budget.consumed.saturating_add(cost.amount);
+            }
+        }
+        _ => {}
+    }
+    move_cursor(state);
+}
+
+/// Records an observation, keeping the observations in order of subject.
+fn observe(
+    state: &mut State,
+    subject: String,
+    value: &Value,
+    seq: u64,
+    now: Timestamp,
+    stale_after: Option<Timestamp>,
+) {
+    let observations = &mut state.world.observations;
+    observations.retain(|observation| observation.subject != subject);
+    let at = observations.partition_point(|observation| observation.subject < subject);
+    observations.insert(
+        at,
+        Observation {
+            subject,
+            value: value.clone(),
+            observed_at: now,
+            result: JournalSeq(seq),
+            stale_after,
+        },
+    );
+}
+
+/// The model's assessment at `said` and the fact it inferred at `recorded`.
+/// The fact holds from when the budget was read.
+pub fn on_assessment(state: &mut State, said: u64, recorded: u64, mut fact: Fact) {
+    on_entry(state, recorded);
+    fact.source = Source::Model {
+        at: JournalSeq(said),
+    };
+    fact.recorded_at = JournalSeq(recorded);
+    fact.valid_from = state
+        .world
+        .observations
+        .iter()
+        .find(|observation| observation.subject.starts_with("erp:cost-centre/"))
+        .map(|observation| observation.observed_at);
+    state.memory.facts.push(fact);
+    for derived in &mut state.memory.derived {
+        derived.as_of = JournalSeq(recorded);
+    }
+}
+
+/// The agent asked at `seq` for the approval of the call of step `of`.
+///
+/// The approval is asked of the approver a constraint names for the step's
+/// tool, and lapses when the budget reading it rests on goes stale.
+pub fn on_approval_requested(state: &mut State, seq: u64, of: StepId) {
+    on_entry(state, seq);
+    let Some((_, _, call)) = call_for(of) else {
+        return;
+    };
+    let Some(approver) =
+        state
+            .intent
+            .constraints
+            .iter()
+            .find_map(|constraint| match &constraint.rule {
+                Rule::ApprovalRequired { tool, approver } if *tool == call.tool => {
+                    Some(approver.clone())
+                }
+                _ => None,
+            })
+    else {
+        return;
+    };
+    let expires_at = state
+        .world
+        .observations
+        .iter()
+        .find(|observation| observation.subject.starts_with("erp:cost-centre/"))
+        .and_then(|observation| observation.stale_after);
+    let id = ApprovalId(state.execution.approvals.len() as u32 + 1);
+    state.execution.approvals.push(Approval {
+        id,
+        step: of,
+        approver,
+        call,
+        requested_at: JournalSeq(seq),
+        decision: Decision::Pending,
+        expires_at,
+        used_by: None,
+    });
+}
+
+/// The approver granted, at `seq`, the pending approval of step `of`.
+pub fn on_approval_granted(state: &mut State, seq: u64, of: StepId) {
+    on_entry(state, seq);
+    if let Some(approval) = state
+        .execution
+        .approvals
+        .iter_mut()
+        .find(|approval| approval.step == of && approval.decision == Decision::Pending)
+    {
+        approval.decision = Decision::Granted {
+            at: JournalSeq(seq),
+        };
+    }
+    // The step that waited for the approval is done.
+    if let Some(waiting) =
+        state.execution.plan.iter_mut().find(
+            |step| matches!(step.action, Action::AwaitApproval { of: target } if target == of),
+        )
+    {
+        waiting.status = StepStatus::Done {
+            at: JournalSeq(seq),
+        };
+    }
+    move_cursor(state);
+}
+
+/// The cursor is the first step of the plan that is not done; with none
+/// left, the goals are achieved.
+fn move_cursor(state: &mut State) {
+    state.execution.cursor = state
+        .execution
+        .plan
+        .iter()
+        .find(|step| !matches!(step.status, StepStatus::Done { .. }))
+        .map(|step| step.id);
+    if state.execution.cursor.is_none() {
+        for goal in &mut state.intent.goals {
+            if goal.status == GoalStatus::Active {
+                goal.status = GoalStatus::Achieved;
+            }
+        }
+    }
+}

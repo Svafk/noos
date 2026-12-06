@@ -67,7 +67,7 @@ The repository is a Rust workspace. Any directory under `core/`, `storage/`,
 | `specification/` | PAS specification drafts and recorded decisions | Scope statement (`scope.md`), decisions (`decisions.md`), and drafts of the journal with test vectors (`journal.md`), the state model (`PAS-0001.md`), the package format (`PAS-0002.md`) and ownership (`ownership.md`) |
 | `core/` | Reference implementation in Rust (`no_std`-compatible core) | `core/cbor` (`pas-cbor`): deterministic CBOR codec; `core/journal` (`pas-journal`): signed, hash-linked journal and storage trait; `core/model` (`pas-model`): state model; `core/package` (`pas-package`): packer and verifier; `core/lease` (`pas-lease`): lease authority, fencing and fork |
 | `storage/` | Storage adapters for the journal | `storage/stoolap` (`pas-storage-stoolap`), shared tests in `storage/testkit` |
-| `adapters/` | Runtime adapters, one crate per agent runtime | Empty |
+| `adapters/` | Runtime adapters, one crate per agent runtime | `adapters/reference` (`pas-runtime-reference`, binary `pas-node`): reference runtime that migrates the procurement agent between two processes |
 | `conformance/` | Conformance and negative test suite | Negative case catalogue (`catalog.md`) of 74 cases, 45 of which run today: 15 in `conformance/journal` (`pas-conformance-journal`) and 30 beside the package and lease crates. The other 29 wait for an end-to-end migration |
 | `benchmarks/` | Reproducible measurements | Stoolap spike (`stoolap-spike.md`), storage scale measurement (`storage-scale.md`), torn copy of a journal store (`storage-torn-copy.md`) |
 | `examples/` | Worked scenarios | `examples/enterprise-procurement`: state of a purchase requisition at its migration points |
