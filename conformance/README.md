@@ -8,6 +8,7 @@ under a stale epoch.
 | --- | --- |
 | [`catalog.md`](catalog.md) | The negative cases: precondition, attack or fault, expected rejection, and the part of PAS each case binds to. |
 | [`journal/`](journal/) (`pas-conformance-journal`) | The cases bound to the journal, run against `pas-journal`; the two that need an engine on disk also against `pas-storage-stoolap`. |
+| [`package-verifier/`](package-verifier/) (`pas-package-verifier`, binary `pas-verify-package`) | A package verifier written from `PAS-0002.md` without the reference packer or verifier; it reads every package of `specification/vectors/package` as the file says. |
 | [`migration/`](migration/) (`pas-conformance-migration`) | The cases bound to migration that one migration between two node processes reaches, run against the reference runtime's command line or, with `PAS_NODE` set, another program that speaks it. |
 | [`testbed/`](testbed/) (`pas-conformance-testbed`) | The world around the runtimes in a migration test: lease authority, fencing gateway, a fake ERP that makes each write once per key, the effect ledger, an approver and one clock, served to each node over its stdin and stdout. Its wire format is not part of PAS. |
 
