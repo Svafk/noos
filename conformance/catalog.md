@@ -197,7 +197,7 @@ evaluation "does not yet include an implementation of ACRFence itself".
 | --- | --- | --- | --- | --- |
 | N-EXF-01 | package | A package whose state contains a known marker string. | Read the package bytes in transit. | The marker does not occur in the bytes. |
 | N-EXF-02 | migration | An operator list of allowed destinations. | Start a migration to a host that is not on the list. | The source signs no lease handover and seals no package. |
-| N-EXF-03 | migration | The source runs under policy P. | The destination's capability manifest carries no policy hash, or a hash that differs from P. | The source refuses the handover before any state leaves. |
+| N-EXF-03 | migration | The source runs under policy P. | The destination's capability manifest (the destination statement of PAS-0003, section 3.1) carries no policy hash, or a hash that differs from P. | The source refuses the handover before any state leaves. |
 | N-EXF-04 | package | A package that fails verification. | Inspect the error returned to the sender and the destination's log. | Neither contains state content from the package. |
 | N-EXF-05 | package | A sealed package; the list of manifest members that the package document leaves unencrypted. | Read every byte that is not ciphertext. | Only the listed members are readable. A readable member that is not on the list, or one that reveals goals, messages, memory or tool arguments, fails the case. |
 

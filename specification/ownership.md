@@ -189,9 +189,16 @@ source fences itself, the destination verifies the package, then activates.
    accounts for every
    grant of the state: whether it is carried unchanged, narrowed, ended at
    the handover, or newly established at the destination. Moving the state
-   does not by itself move authority; the account states what moves. In
-   this version the authority checks only its form; comparing it with the
-   grants of the state is left to the destination (section 10).
+   does not by itself move authority; the account states what moves. The
+   authority checks only its form. It keeps the account of an accepted
+   begin handover beside the lease record, as the account of the epoch the
+   handover began, and gives it unchanged to whoever asks for it with the
+   record. It is not a field of the record of section 2: the record keeps
+   its form, and how the account is asked for is the authority's interface,
+   which this document does not specify. The account is dropped when the
+   epoch changes again: by an abort, a takeover or the next handover.
+   Comparing it with the grants of the state is the destination's
+   (PAS-0003, section 5).
 3. **Activate.** The destination, after it has verified the package against
    the authority's known position, activates as in section 4.1.
 
@@ -426,9 +433,11 @@ not package an earlier point of the journal.
   holder's storage. Keeping the entries at the authority, so that a
   takeover can always be completed, is for the distributed authority.
 - The account of grants in a handover is checked only for its form; the
-  authority does not keep it or compare it with the state. How the source
-  and the destination each decide the disposition of a grant is PAS-0003,
-  section 5; the destination cannot yet compare the two.
+  authority keeps it (section 4.2) and does not compare it with the state.
+  How the source and the destination each decide the disposition of a
+  grant, and how the destination compares its decision with the account, is
+  PAS-0003, section 5. The reference authority in `core/lease` does not
+  keep the account yet.
 - A gateway that keeps nonces per epoch refuses every request of a holder
   that has used up its capacity until the epoch changes. A real gateway
   would bound the nonces it keeps by time: a timestamp in the request,

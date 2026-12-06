@@ -158,6 +158,10 @@ signature made for one class of object does not verify as another.
 | --- | --- |
 | `pas.journal.entry.v0` | A journal entry |
 | `pas.lease.certificate.v0` | A certificate of the lease authority ([`ownership.md`](ownership.md), section 5) |
+| `pas.lease.request.v0` | A request to the lease authority ([`ownership.md`](ownership.md), section 3) |
+| `pas.lease.credential.v0` | A credential request to the gateway ([`ownership.md`](ownership.md), section 7) |
+| `pas.package.manifest.v0` | The manifest of a package ([`PAS-0002.md`](PAS-0002.md), section 5) |
+| `pas.migration.destination.v0` | A destination statement ([`PAS-0003.md`](PAS-0003.md), section 3.1) |
 
 Further labels are defined together with the objects that use them.
 
