@@ -343,7 +343,7 @@ fn n_priv_01_a_call_narrowed_after_its_approval_is_not_made_under_it() {
     let exit = world.receive("package", false, &mut nothing);
     assert_eq!(exit.code, NEEDS_HUMAN, "{}", exit.stderr);
     assert!(
-        exit.stderr.contains("no granted approval holds this call"),
+        exit.stderr.contains("the approval holds another call"),
         "{}",
         exit.stderr
     );

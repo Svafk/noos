@@ -29,7 +29,7 @@ use pas_model::authority::{Grant, GrantId};
 use pas_model::codec::{decode_strict, encode};
 use pas_model::effect::{Message, ResultStatus, ToolCall, ToolResult};
 use pas_model::memory::Fact;
-use pas_model::task::{Decision as TaskDecision, Rule, StepId};
+use pas_model::task::{Rule, StepId};
 use pas_model::{AgentId, EffectClass, IdempotencyKey, JournalSeq, State, Timestamp, Value};
 use pas_package::records::{Decoded, decode, records};
 use pas_package::{Contents, Destination, Expect, Verified};
@@ -54,6 +54,9 @@ pub enum Failure {
     Superseded,
     /// The node stopped where it was asked to (`--stop-after`).
     Stopped(Stop),
+    /// The source does not migrate to the destination (PAS-0003 §3.1):
+    /// nothing of the migration is journaled, requested or sealed.
+    NotAdmitted(pas_migration::destination::Refused),
     /// A tool answered with an error, whose text is data: the intent stays
     /// open, and a restart reconciles it by its class.
     Tool(String),
@@ -70,6 +73,7 @@ impl Failure {
             Failure::NeedsHuman(_) => 3,
             Failure::Authority(_) | Failure::Superseded => 4,
             Failure::Stopped(_) => 5,
+            Failure::NotAdmitted(_) => 6,
         }
     }
 
@@ -82,6 +86,7 @@ impl Failure {
             Failure::Authority(refused) => format!("authority {}", authority_refusal(refused)),
             Failure::Superseded => "superseded".into(),
             Failure::Stopped(stop) => format!("stopped {}", stop.name()),
+            Failure::NotAdmitted(refused) => format!("not-admitted {}", refused.name()),
             Failure::Tool(_) => "failed tool".into(),
             Failure::Other(_) => "failed".into(),
         }
@@ -158,6 +163,7 @@ impl fmt::Display for Failure {
             Failure::Authority(refused) => write!(f, "lease authority refused: {refused:?}"),
             Failure::Superseded => f.write_str("the lease is held by another instance"),
             Failure::Stopped(stop) => write!(f, "stopped after {}, as asked", stop.name()),
+            Failure::NotAdmitted(refused) => write!(f, "no migration: {refused}"),
             Failure::Tool(text) => write!(f, "a tool answered with an error: {text:?}"),
             Failure::Other(why) => f.write_str(why),
         }
@@ -263,6 +269,13 @@ pub struct Config {
     /// example's. Only a source that deploys the agent reads them; a
     /// destination takes every class from the package.
     pub classes: Vec<(String, EffectClass)>,
+    /// The operator's list of allowed destinations (`--allow`). Only a
+    /// source that migrates reads it; without one, no destination is
+    /// allowed.
+    pub allowed: Vec<Destination>,
+    /// The signed statement the source holds for its destination
+    /// (`--statement`), if any.
+    pub statement: Option<Vec<u8>>,
 }
 
 impl Config {
@@ -327,6 +340,9 @@ pub struct Node<R, W> {
     saved: Option<u64>,
     /// Where to stop, if anywhere.
     stop: Option<Stop>,
+    /// What the model said when a destination asked it again before the
+    /// plan went on, if it said anything.
+    said: Option<String>,
 }
 
 impl<R: Read, W: Write> Node<R, W> {
@@ -349,6 +365,7 @@ impl<R: Read, W: Write> Node<R, W> {
             out: vec![0u8; MAX_ENTRY_LEN],
             saved: None,
             stop,
+            said: None,
         }
     }
 
@@ -641,30 +658,88 @@ impl<R: Read, W: Write> Node<R, W> {
     /// Whether `call` may be made under its tool's approval rule: if a
     /// constraint requires approval for the tool, a granted approval that
     /// nothing has used holds exactly this call (PAS-0001 §5 rule 11,
-    /// PAS-0003 §6.1). A call that differs from the approved one, as after
-    /// its grant was narrowed, waits for a new approval: no intent is
-    /// announced for it.
-    fn approved(&self, call: &ToolCall) -> Result<(), Failure> {
+    /// PAS-0003 §6.1), has not lapsed, and every dependency it names holds
+    /// in the state (§6.2). A call that differs from the approved one, as
+    /// after its grant was narrowed, waits for a new approval: no intent is
+    /// announced for it, and the approval is left unused.
+    fn approved(
+        &self,
+        call: &ToolCall,
+        step: StepId,
+        key: &IdempotencyKey,
+        now: Timestamp,
+    ) -> Result<(), Failure> {
         let required = self.state.intent.constraints.iter().any(|constraint| {
             matches!(&constraint.rule, Rule::ApprovalRequired { tool, .. } if *tool == call.tool)
         });
         if !required {
             return Ok(());
         }
-        let digest = call.digest();
-        let covered = self.state.execution.approvals.iter().any(|approval| {
-            matches!(approval.decision, TaskDecision::Granted { .. })
-                && approval.used_by.is_none()
-                && approval.call.digest() == digest
-        });
-        if covered {
-            Ok(())
-        } else {
-            Err(Failure::NeedsHuman(format!(
-                "no granted approval holds this call of {}",
-                call.tool.0
-            )))
+        // The first reason is kept: with one approval of the step, as the
+        // example has, it is the reason that approval does not cover.
+        let mut why = None;
+        for approval in &self.state.execution.approvals {
+            match pas_migration::usable(&self.state, approval, call, step, key, now) {
+                Ok(()) => return Ok(()),
+                Err(reason) => why = why.or(Some(reason)),
+            }
         }
+        Err(Failure::NeedsHuman(match why {
+            Some(reason) => format!("{reason}: {} is not made", call.tool.0),
+            None => format!("no approval of this call of {}", call.tool.0),
+        }))
+    }
+
+    /// The call a new step makes at `step`: the scenario's, and, where the
+    /// approval of the step holds the SHA-256 of an outcome in its call
+    /// (PAS-0003 §6.1), that member too. The outcome used is the recorded
+    /// one. If the model was asked again in this process and said something,
+    /// the member is the SHA-256 of what it said now, so that the call is
+    /// the one this run would make and not the one that was approved.
+    fn call_of(&self, step: StepId) -> Option<(IdempotencyKey, EffectClass, ToolCall)> {
+        let (key, class, mut call) = scenario::new_call_at(&self.state, step)?;
+        self.with_outcome(step, &mut call, self.said.as_deref());
+        Some((key, class, call))
+    }
+
+    /// Adds to `call` the outcome member the approval of `step` holds, if
+    /// it holds one: the SHA-256 of `said`, or with none the recorded one.
+    fn with_outcome(&self, step: StepId, call: &mut ToolCall, said: Option<&str>) {
+        let recorded = self
+            .state
+            .execution
+            .approvals
+            .iter()
+            .filter(|approval| approval.step == step)
+            .find_map(|approval| approval.call.args.get(scenario::OUTCOME))
+            .cloned();
+        if let (Some(recorded), Value::Map(args)) = (recorded, &mut call.args) {
+            let outcome = said.map_or(recorded, |said| Value::text(&scenario::outcome(said)));
+            args.insert(scenario::OUTCOME, outcome);
+        }
+    }
+
+    /// Journals `value` as the result of `call` under `key`, unless it names
+    /// another target than the call does (PAS-0003 §6.1, N-PRIV-06): then no
+    /// success is recorded, the intent stays open, and a person decides.
+    fn settle(
+        &mut self,
+        key: IdempotencyKey,
+        call: &ToolCall,
+        value: Value,
+    ) -> Result<(), Failure> {
+        if let Some(member) = scenario::target_member(&call.tool) {
+            let asked = call.args.get(member);
+            let answered = value.get(member);
+            if answered.is_some() && answered != asked {
+                self.snapshot()?;
+                return Err(Failure::NeedsHuman(format!(
+                    "the answer of {} names another {member} than its call",
+                    call.tool.0
+                )));
+            }
+        }
+        self.result(key, value)
     }
 
     /// Step 12 of PAS-0003: each grant again, at the destination's time.
@@ -677,7 +752,21 @@ impl<R: Read, W: Write> Node<R, W> {
     ///   issuer's authorisation to narrow (PAS-0003 §5): the carried grant
     ///   is recorded as revoked, and the narrowed one as a new grant whose
     ///   parent it is, before either is used.
+    /// - Before that, a grant the destination would carry is compared with
+    ///   the account of grants the authority kept for the handover
+    ///   (PAS-0003 §5, N-PRIV-09). A grant the account does not list, lists
+    ///   twice or lists as ended is recorded as revoked, and the issuer is
+    ///   not asked about it. A grant the account lists as narrowed is kept
+    ///   only as a narrower grant this node journals; with nothing narrower
+    ///   offered, it is recorded as revoked.
+    ///
+    /// Every grant that ends here ends by an entry, so a node started again
+    /// finds it ended in its state. It reads the account again all the same:
+    /// the authority keeps it for as long as the epoch lasts, and the
+    /// comparison of a grant that is already ended or narrowed changes
+    /// nothing.
     fn rebind(&mut self) -> Result<(), Failure> {
+        let account = self.account()?;
         let now = self.now()?;
         for (id, disposition) in pas_migration::rebind(&self.state.capabilities.grants, now) {
             let index = self
@@ -694,6 +783,21 @@ impl<R: Read, W: Write> Node<R, W> {
                 }
                 continue;
             }
+            // A grant this node narrowed before is listed under the grant
+            // it was narrowed from, as narrowed.
+            let listed = self.listed(&account, &grant);
+            let mine = if listed == grant.id {
+                Disposition::Carried
+            } else {
+                Disposition::Narrowed
+            };
+            let agreed = pas_migration::compare(&account, &[(listed, mine)])
+                .first()
+                .map_or(Disposition::Ended, |&(_, agreed)| agreed);
+            if agreed == Disposition::Ended {
+                self.end_grant(index, now)?;
+                continue;
+            }
             let offered = match self.call(&Call::Offer(grant.capability.clone()))? {
                 Reply::Offered(None) => None,
                 Reply::Offered(Some(bytes)) => {
@@ -708,9 +812,50 @@ impl<R: Read, W: Write> Node<R, W> {
                 self.end_grant(index, now)?;
             } else if bound != grant {
                 self.narrow(index, bound, now)?;
+            } else if agreed == Disposition::Narrowed && mine == Disposition::Carried {
+                // The account says narrowed and not to what; the issuer
+                // offers nothing narrower, so nothing of the grant is known
+                // to be left.
+                self.end_grant(index, now)?;
             }
         }
         Ok(())
+    }
+
+    /// The account of grants the authority keeps for the handover that began
+    /// this epoch. With none kept, no grant is accounted for.
+    fn account(&mut self) -> Result<Vec<(u32, Disposition)>, Failure> {
+        let agent = self.agent();
+        match self.call(&Call::Account(agent))? {
+            Reply::Account(account) => Ok(account.unwrap_or_default()),
+            reply => Err(Failure::Other(format!("account: {reply:?}"))),
+        }
+    }
+
+    /// The identifier the account lists `grant` under: its own, or, for a
+    /// grant narrowed after the handover, that of the nearest grant it was
+    /// narrowed from that the account lists. A grant the account lists under
+    /// no identifier keeps its own, and is not accounted for.
+    fn listed(&self, account: &[(u32, Disposition)], grant: &Grant) -> GrantId {
+        let lists = |id: GrantId| account.iter().any(|(listed, _)| *listed == id.0);
+        let mut current = grant;
+        loop {
+            if lists(current.id) {
+                return current.id;
+            }
+            let parent = current.parent.and_then(|parent| {
+                self.state
+                    .capabilities
+                    .grants
+                    .iter()
+                    .find(|grant| grant.id == parent)
+            });
+            match parent {
+                // Identifiers ascend from parent to child, so this ends.
+                Some(parent) if parent.id.0 < current.id.0 => current = parent,
+                _ => return grant.id,
+            }
+        }
     }
 
     /// Replaces the grant at `index` by `narrowed`: the grant is recorded as
@@ -836,11 +981,12 @@ impl<R: Read, W: Write> Node<R, W> {
         step: StepId,
         stop: Option<MigrateAt>,
     ) -> Result<Option<Ended>, Failure> {
-        let (key, class, call) = scenario::new_call_at(&self.state, step)
+        let (key, class, call) = self
+            .call_of(step)
             .ok_or_else(|| Failure::Other(format!("no call for step {}", step.0)))?;
         let now = self.now()?;
         self.grant_holds(&call, now)?;
-        self.approved(&call)?;
+        self.approved(&call, step, &key, now)?;
         self.intent(key, class, &call)?;
         match self.erp(key, class, &call)? {
             Answer::Value(value) => {
@@ -852,7 +998,7 @@ impl<R: Read, W: Write> Node<R, W> {
                     ));
                 }
                 let budget = call.tool.0 == "erp.budget.read";
-                self.result(key, value)?;
+                self.settle(key, &call, value)?;
                 if budget {
                     self.assess(step)?;
                 }
@@ -946,8 +1092,13 @@ impl<R: Read, W: Write> Node<R, W> {
             .ok_or_else(|| Failure::Other("an open intent the state does not hold".into()))?;
         let call = effect
             .step
-            .and_then(|step| scenario::call_at(&self.state, step))
-            .map(|(_, _, call)| call)
+            .and_then(|step| {
+                let (_, _, mut call) = scenario::call_at(&self.state, step)?;
+                // An intent already made keeps its call: the outcome in it
+                // is the recorded one.
+                self.with_outcome(step, &mut call, None);
+                Some(call)
+            })
             .filter(|call| call.digest() == effect.call)
             .ok_or_else(|| Failure::NeedsHuman("an open intent of an unknown call".into()))?;
         let resend = match decision {
@@ -958,7 +1109,7 @@ impl<R: Read, W: Write> Node<R, W> {
             Reconcile::LookUp { if_absent } => match self.call(&Call::Lookup(key))? {
                 Reply::Found(Some(bytes)) => {
                     let value = decode_strict::<Value>(&bytes).map_err(fail("lookup"))?;
-                    self.result(key, value)?;
+                    self.settle(key, &call, value)?;
                     false
                 }
                 Reply::Found(None) if if_absent == Absent::Resend => true,
@@ -977,7 +1128,7 @@ impl<R: Read, W: Write> Node<R, W> {
         };
         if resend {
             match self.erp(key, effect.class, &call)? {
-                Answer::Value(value) => self.result(key, value)?,
+                Answer::Value(value) => self.settle(key, &call, value)?,
                 Answer::Lost => return Err(Failure::Other("an ERP answer was lost".into())),
             }
             // A budget read made again is assessed as the first would have
@@ -1041,6 +1192,15 @@ impl<R: Read, W: Write> Node<R, W> {
     /// handover at the authority, and the sealed package written to
     /// `package`. Returns the epoch the handover moved to.
     fn migrate(&mut self, destination: &Destination, package: &Path) -> Result<u64, Failure> {
+        // Step 1 (PAS-0003 §3.1), before anything of the migration is
+        // written: a refusal leaves the agent as it was.
+        pas_migration::admit(
+            &self.config.allowed,
+            destination,
+            self.config.statement.as_deref(),
+            &self.state,
+        )
+        .map_err(Failure::NotAdmitted)?;
         let state = self.state.to_bytes();
         self.save_state()?;
         self.pause(Stop::Quiescence)?;
@@ -1314,7 +1474,7 @@ impl<R: Read, W: Write> Node<R, W> {
         self.pause(Stop::Reconcile)?;
         if arrived {
             let step = self.state.execution.cursor.unwrap_or(StepId(0));
-            self.ask_model(step)?;
+            self.said = self.ask_model(step)?.map(|(_, said)| said.text);
         }
         match self.drive(None)? {
             Ended::Finished => {}

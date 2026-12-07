@@ -8,12 +8,15 @@
 //!                  --instance HEX16 --migrate-at POINT
 //!                  [--to-sign HEX32 --to-encrypt HEX32] [--abort]
 //!                  [--stop-after STOP] [--class TOOL=CLASS]
+//!                  [--allow FILE] [--statement FILE]
 //! pas-node receive --dir D --package F --authority HEX32 --gateway HEX16
 //!                  --instance HEX16 --seed HEX32 [--stop-after STOP]
 //! pas-node restart --dir D --package F --authority HEX32 --gateway HEX16
 //!                  --instance HEX16 [--seed HEX32]
 //!                  [--migrate-at POINT --to-sign HEX32 --to-encrypt HEX32]
 //!                  [--abort] [--stop-after STOP]
+//!                  [--allow FILE] [--statement FILE]
+//! pas-node statement --seed HEX32 --policy HEX32 --issued-at MS --out FILE
 //! ```
 //!
 //! POINT is `before-approval`, `awaiting-approval`, `during-submission`, or
@@ -28,37 +31,54 @@
 //! `idempotent`, `compensable` or `at-most-once`. A destination takes every
 //! class from the package.
 //!
+//! Before a source migrates it makes the checks of PAS-0003, section 3.1.
+//! `--allow` names the operator's list of allowed destinations: a text file
+//! with one destination a line, its signing key and its encryption key in
+//! hexadecimal with a space between. `--statement` names the destination
+//! statement the source holds: the signed object, as bytes. Without a list
+//! no destination is allowed, and without a statement none has stated what
+//! it is; the source then stops before it writes anything of the migration.
+//! `statement` writes the statement of the destination whose keys derive
+//! from `--seed`, running under the policy with the digest `--policy`,
+//! issued at `--issued-at`; it talks to no one.
+//!
 //! The node talks to the testbed over its standard input and output, one
 //! length-prefixed frame at a time, and writes what it does to standard
 //! error. Its last line there is `outcome: KIND [REASON]`, in words a test
 //! can compare: `done migrated`, `done finished`, `done aborted`,
 //! `stopped STOP`, `refused RULE` (for example `refused replayed` or
 //! `refused head-mismatch`), `needs-human`, `authority REFUSAL`,
-//! `superseded` or `failed`.
+//! `not-admitted CHECK` (`not-allowed`, `no-statement`, `statement`,
+//! `other-keys` or `other-policy`), `superseded`, `failed tool` or `failed`.
 //!
 //! Exit status: 0 done; 1 failed; 2 the package was refused; 3 a person
 //! must decide; 4 the lease authority refused a request, or the lease is
-//! another instance's; 5 stopped, as asked with `--stop-after`; 64 bad
-//! arguments.
+//! another instance's; 5 stopped, as asked with `--stop-after`; 6 the
+//! source does not migrate to this destination; 64 bad arguments.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::files::write_atomic;
 use crate::keys::Keys;
 use crate::node::{self, Config, Finish, MigrateAt, Plan, Stop};
 use pas_conformance_testbed::wire::Client;
-use pas_model::EffectClass;
+use pas_migration::Statement;
+use pas_model::{Digest, EffectClass, Timestamp};
 use pas_package::Destination;
 
 const USAGE: &str = "usage: pas-node run --dir D --package F --authority HEX32 --gateway HEX16 \
 --instance HEX16 --migrate-at POINT [--to-sign HEX32 --to-encrypt HEX32] [--abort] [--stop-after STOP] \
-[--class TOOL=CLASS]\n       \
+[--class TOOL=CLASS] [--allow FILE] [--statement FILE]\n       \
 pas-node receive --dir D --package F --authority HEX32 --gateway HEX16 --instance HEX16 \
 --seed HEX32 [--stop-after STOP]\n       \
 pas-node restart --dir D --package F --authority HEX32 --gateway HEX16 --instance HEX16 \
-[--seed HEX32] [--migrate-at POINT --to-sign HEX32 --to-encrypt HEX32] [--abort] [--stop-after STOP]";
+[--seed HEX32] [--migrate-at POINT --to-sign HEX32 --to-encrypt HEX32] [--abort] [--stop-after STOP] \
+[--allow FILE] [--statement FILE]\n       \
+pas-node statement --seed HEX32 --policy HEX32 --issued-at MS --out FILE";
 
 fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     if text.len() != 2 * N || !text.is_ascii() {
@@ -106,7 +126,61 @@ impl Arguments {
             gateway: self.hex("gateway")?,
             instance: self.hex("instance")?,
             classes: Vec::new(),
+            allowed: self.allowed()?,
+            statement: self
+                .0
+                .get("statement")
+                .map(|path| fs::read(path).map_err(|error| format!("--statement {path}: {error}")))
+                .transpose()?,
         })
+    }
+
+    /// The destinations of the file `--allow` names, one a line.
+    fn allowed(&self) -> Result<Vec<Destination>, String> {
+        let Some(path) = self.0.get("allow") else {
+            return Ok(Vec::new());
+        };
+        let text = fs::read_to_string(path).map_err(|error| format!("--allow {path}: {error}"))?;
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let mut keys = line.split_whitespace();
+                match (
+                    keys.next().and_then(unhex),
+                    keys.next().and_then(unhex),
+                    keys.next(),
+                ) {
+                    (Some(signing), Some(encryption), None) => Ok(Destination {
+                        signing,
+                        encryption,
+                    }),
+                    _ => Err(format!("--allow {path}: {line:?} is not two keys")),
+                }
+            })
+            .collect()
+    }
+
+    /// `pas-node statement`: writes the signed statement of the destination
+    /// whose keys derive from `--seed`.
+    fn write_statement(&self) -> Result<(), String> {
+        let keys = Keys::from_seed(&self.hex("seed")?);
+        let issued_at = self
+            .text("issued-at")?
+            .parse()
+            .map_err(|_| "--issued-at is not a number of milliseconds".to_string())?;
+        let statement = Statement {
+            destination: keys.destination,
+            policy: Digest(self.hex("policy")?),
+            components: vec![("pas-node".into(), env!("CARGO_PKG_VERSION").into())],
+            issued_at: Timestamp(issued_at),
+        };
+        let mut signed = vec![0u8; 1024];
+        let length = statement
+            .sign(&keys.signer, &mut signed)
+            .map_err(|error| format!("statement: {error}"))?;
+        let out = self.text("out")?;
+        write_atomic(Path::new(out), &signed[..length])
+            .map_err(|error| format!("--out {out}: {error}"))
     }
 
     fn package(&self) -> Result<PathBuf, String> {
@@ -183,6 +257,15 @@ pub fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(64);
     };
+    if command == "statement" {
+        return match parsed.write_statement() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("pas-node: {why}\n{USAGE}");
+                ExitCode::from(64)
+            }
+        };
+    }
     let client = Client::new(io::stdin().lock(), io::stdout().lock());
     let outcome = match command.as_str() {
         "run" => start(&parsed, |config, stop| {

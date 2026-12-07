@@ -16,7 +16,7 @@
 //!   approver's answer.
 
 use enterprise_procurement::{Entry, Point, journal, state};
-use pas_model::authority::{Quantity, Unit};
+use pas_model::authority::{Quantity, ToolId, Unit};
 use pas_model::effect::{Effect, EffectStatus, Message, Part, Role, ToolCall};
 use pas_model::memory::{ArtefactRef, Disposition, Fact, Handle, HandleKind, Observation, Source};
 use pas_model::task::{
@@ -230,6 +230,28 @@ fn cost_of(call: &ToolCall) -> Option<Quantity> {
         },
         amount: u64::try_from(amount).ok()?,
     })
+}
+
+/// The member of a call's arguments that holds the SHA-256, in hexadecimal,
+/// of an outcome the call was approved for (PAS-0003 §6.1). The example
+/// approves no outcome and its calls do not have the member; a call has it
+/// only where the approval of its step does.
+pub const OUTCOME: &str = "outcome_sha256";
+
+/// The value of [`OUTCOME`] for the outcome `text`.
+pub fn outcome(text: &str) -> String {
+    hex(&sha256(text.as_bytes()).0)
+}
+
+/// The member that names what a call of `tool` acts on, in its arguments
+/// and, if the tool's answer names it too, in its result (PAS-0003 §6.1).
+/// The schemas of the example's tools are not in this repository; this is
+/// what the reference runtime takes them to define.
+pub fn target_member(tool: &ToolId) -> Option<&'static str> {
+    match tool.0.as_str() {
+        "erp.requisition.submit" | "erp.audit.append" => Some("requisition"),
+        _ => None,
+    }
 }
 
 /// The entry at `seq` is one the state does not read: it only moves on.

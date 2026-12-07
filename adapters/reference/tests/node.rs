@@ -165,10 +165,34 @@ impl Run {
     }
 
     fn run(&self, point: Point, abort: bool) -> i32 {
-        let destination = Keys::from_seed(&DESTINATION_SEED).destination;
+        let keys = Keys::from_seed(&DESTINATION_SEED);
+        let destination = keys.destination;
+        // What PAS-0003 §3.1 asks of the operator and of the destination.
+        std::fs::write(
+            self.path("allow"),
+            format!(
+                "{} {}\n",
+                hex(&destination.signing),
+                hex(&destination.encryption)
+            ),
+        )
+        .unwrap();
+        let statement = pas_migration::Statement {
+            destination,
+            policy: state(point).trust.policy.digest,
+            components: vec![("pas-node".into(), "test".into())],
+            issued_at: pas_model::Timestamp(READ_AT),
+        };
+        let mut signed = vec![0u8; 1024];
+        let length = statement.sign(&keys.signer, &mut signed).unwrap();
+        std::fs::write(self.path("statement"), &signed[..length]).unwrap();
         let mut arguments = vec!["run".to_string()];
         arguments.extend(self.common("source", &SOURCE_INSTANCE));
         arguments.extend([
+            "--allow".into(),
+            self.path("allow").display().to_string(),
+            "--statement".into(),
+            self.path("statement").display().to_string(),
             "--migrate-at".into(),
             point.name().into(),
             "--to-sign".into(),

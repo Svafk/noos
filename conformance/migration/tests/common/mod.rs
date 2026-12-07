@@ -30,10 +30,10 @@ use pas_lease::gateway::{CredentialRequest, GatewayId};
 use pas_lease::request::{Entries, Operation, Request};
 use pas_model::codec::encode;
 use pas_model::effect::Part;
-use pas_model::{AgentId, State, Timestamp, Value, decode_strict};
+use pas_model::{AgentId, Digest, State, Timestamp, Value, decode_strict};
 use pas_package::format::{self, SectionEntry};
 use pas_package::records::{Decoded, decode, records};
-use pas_package::{Expect, Manifest, SectionKind, Verified};
+use pas_package::{Destination, Expect, Manifest, SectionKind, Verified};
 use pas_runtime_reference::keys::{Keys, OsRng, genesis, random16, sha256, source};
 use pas_storage_stoolap::StoolapStore;
 
@@ -77,6 +77,16 @@ pub fn principal() -> SigningKey {
 
 pub fn destination() -> Keys {
     Keys::from_seed(&DESTINATION_SEED)
+}
+
+/// The files of a world that hold the operator's list of allowed
+/// destinations and the destination's statement.
+pub const ALLOW: &str = "allow";
+pub const STATEMENT: &str = "statement";
+
+/// The digest of the policy the agent runs under.
+pub fn policy() -> Digest {
+    state(Point::BeforeApproval).trust.policy.digest
 }
 
 pub fn agent() -> AgentId {
@@ -305,7 +315,20 @@ impl World {
             None => arguments.extend(["--migrate-at".into(), "none".into()]),
             Some(point) => {
                 let to = destination().destination;
+                // What PAS-0003 §3.1 asks for: the operator's list and the
+                // destination's statement. A test that wrote its own keeps
+                // them.
+                if !self.path(ALLOW).exists() {
+                    self.allow(&[to]);
+                }
+                if !self.path(STATEMENT).exists() {
+                    self.state_policy(policy());
+                }
                 arguments.extend([
+                    "--allow".into(),
+                    self.path(ALLOW).display().to_string(),
+                    "--statement".into(),
+                    self.path(STATEMENT).display().to_string(),
                     "--migrate-at".into(),
                     point.name().into(),
                     "--to-sign".into(),
@@ -316,6 +339,35 @@ impl World {
             }
         }
         arguments
+    }
+
+    /// Writes the operator's list of allowed destinations.
+    pub fn allow(&self, allowed: &[Destination]) {
+        let lines: String = allowed
+            .iter()
+            .map(|to| format!("{} {}\n", hex(&to.signing), hex(&to.encryption)))
+            .collect();
+        fs::write(self.path(ALLOW), lines).unwrap();
+    }
+
+    /// Has the destination state, with `pas-node statement`, that it runs
+    /// under the policy with the digest `policy`.
+    pub fn state_policy(&self, policy: Digest) {
+        let status = Command::new(program())
+            .args([
+                "statement",
+                "--seed",
+                &hex(&DESTINATION_SEED),
+                "--policy",
+                &hex(&policy.0),
+                "--issued-at",
+                &READ_AT.to_string(),
+                "--out",
+                &self.path(STATEMENT).display().to_string(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "pas-node statement");
     }
 
     /// The destination's arguments after its command, for the package file
