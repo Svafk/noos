@@ -12,7 +12,7 @@ one crate per runtime.
 ```text
 pas-node run --dir D --migrate-at POINT --package F --to-sign HEX32
              --to-encrypt HEX32 --authority HEX32 --gateway HEX16
-             --instance HEX16 [--abort]
+             --instance HEX16 [--abort] [--allow FILE] [--statement FILE]
 pas-node receive --dir D --package F --seed HEX32 --authority HEX32
                  --gateway HEX16 --instance HEX16
 ```
@@ -35,8 +35,20 @@ every ERP call, and make every ERP call through the gateway. A node reads
 time only from the testbed. Its standard input and output carry the
 testbed's frames; it reports on standard error.
 
+Before it migrates, `run` makes the checks of PAS-0003, section 3.1:
+`--allow FILE` names the operator's list of allowed destinations (one a
+line: signing key and encryption key in hexadecimal), and `--statement
+FILE` the destination's signed statement, which
+`pas-node statement --seed HEX32 --policy HEX32 --issued-at MS --out FILE`
+writes. Without a list that names the destination and a statement under
+the agent's policy, the source writes nothing of the migration and exits 6.
+`pas-node restart` and `--stop-after`, `--class` and the outcome line are
+described in `reference/src/cli.rs`.
+
 Exit status: 0 done; 1 failed; 2 the package was refused; 3 a person must
-decide; 4 the lease authority refused a request; 64 bad arguments.
+decide; 4 the lease authority refused a request, or the lease is another
+instance's; 5 stopped, as asked; 6 the source does not migrate to this
+destination; 64 bad arguments.
 
 What the scenario takes from the example rather than from a model or a
 person: the deployment (entries 0 to 6 and the state that reflects them),

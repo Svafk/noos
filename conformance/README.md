@@ -183,6 +183,58 @@ All seven are covered with a limit:
 - N-RPL-07: a denied approval stands in for the failed security check
   (as N-INJ-01's limit is written); there is no security check to fail.
 
+### What a migration is bound to
+
+`migration/tests/binding.rs` runs the cases of PAS-0003, sections 3.1, 3.2,
+5, 6.1 and 6.2. A source is given the operator's list of allowed
+destinations (`--allow`) and the destination's statement (`--statement`,
+written by `pas-node statement`); every other test of this suite gives it a
+list that names the destination and a statement under the agent's policy.
+A source that is refused exits 6 with `outcome: not-admitted CHECK`. Four
+cases need a state the reference runtime does not produce; their package is
+built by hand as N-DUP-08's is, from the honest source's journal with the
+state changed before the checkpoint.
+
+| Case | Test | State |
+| --- | --- | --- |
+| N-EXF-02 | `n_exf_02_a_destination_not_on_the_list_gets_no_handover_and_no_package`: the operator's list names another host. The source exits with `not-admitted not-allowed`; no begin handover reached the authority, no package file exists, its journal holds no checkpoint and no lease transfer, and the lease is its own in epoch 1. Twin: the list names the destination, and the same source, started again, migrates | Runs |
+| N-EXF-03 | `n_exf_03_a_statement_under_another_policy_or_none_stops_the_source`: the destination's statement names another policy digest (`not-admitted other-policy`), or has no policy digest (`not-admitted statement`); in both the source leaves what N-EXF-02 checks. Twin: with a statement under the agent's policy, the same source, started again, migrates | Runs |
+| N-RBK-06 | `n_rbk_06_what_the_destination_held_before_is_not_combined_with_the_package`: the destination's directory already holds the journal, state and snapshot of a run of the same agent that went further. After the import its journal is the package's, entry for entry, then its own entries, none of them from the journal held before; the migration completes and its state agrees with its journal | Runs, with a limit |
+| N-PRIV-04 | `n_priv_04_an_approval_for_one_target_covers_no_call_to_another`: the package's approval holds the submission of another requisition. The approver grants it; the destination makes no intent and no write for the step's call, and leaves the approval unused. Twin: the same hand-built package with the approval unchanged completes with the approved call | Runs, with a limit |
+| N-PRIV-06 | `n_priv_06_an_answer_that_names_another_target_records_no_success`: the ERP answers the submission naming another requisition. The destination journals no result, the effect stays intended, no audit is written, and it stops for a person; started again, it looks the effect up and stops the same way. Twin: an answer that names the call's requisition completes | Runs, with a limit |
+| N-RPL-08 | `n_rpl_08_an_approval_for_one_outcome_covers_no_call_with_another`: the approved call holds the SHA-256 of an outcome O1; at the destination the model is asked again and says O2. The call that carries O2 is not made: no intent, no write, the approval unused. Twin: the model says nothing, and the call made is the approved one, with O1's digest | Runs, with a limit |
+| N-PRIV-09 | `n_priv_09_a_grant_the_account_does_not_carry_is_ended_at_the_destination`: the account of the begin handover lists the write grant as ended, or does not list it, while the package's state would carry it. The destination records the grant as revoked by one entry, does not ask the issuer about it, requests no credential under it and stops for a person. Twin: the account passed through unchanged carries the grant and the migration completes | Runs, with a limit |
+| N-PRIV-07 | `n_priv_07_an_approval_under_another_policy_or_a_retired_fact_is_not_used`: the approval depends on a policy digest that is not the state's, or on a fact retired before the checkpoint. No intent, no write, the approval granted and unused. Twin: the approval depends on the state's policy and on the same fact, not retired, and the submission is made | Runs |
+| N-RBK-05 | `n_rbk_05_an_approval_of_one_artefact_covers_no_other`: the approval depends on an artefact digest D1; the state names, and the package carries, the artefact with D2. No intent, no write, the approval unused. Twin: the approval depends on D2 and the submission is made | Runs |
+
+Five of these are covered with a limit:
+
+- N-RBK-06: the journal and the state are tested. The tool half of
+  PAS-0003, section 3.2, a destination that offers a tool only with another
+  schema, is not: the test world's tools have one schema each, and
+  `pas-node` does not compare schema digests with its environment.
+- N-PRIV-04: the test shows an approval for one target refusing a call to
+  another. The other half, an approval already used for one effect and
+  tried for a second, cannot reach a node in a package: a state whose used
+  approval does not match its effect fails PAS-0001, section 5, rule 11,
+  and the package is refused. That half is
+  `n_priv_04_an_approval_covers_one_call_once` in
+  `core/migration/tests/rules.rs`, a test of the rule alone.
+- N-PRIV-06: the test shows the answer's target compared with the call's.
+  The case's setup, a tool that takes its target from a session, is not
+  run: nothing in a tool's descriptor says that it does (PAS-0003,
+  section 9). Which member of a result names the target is fixed in the
+  reference runtime for the example's tools; their schemas are not in this
+  repository.
+- N-RPL-08: the example approves no outcome, so the member that carries
+  the outcome's digest is added to the approved call by hand, and the
+  reference runtime adds it to a step's call only where the step's approval
+  holds one. The model is scripted.
+- N-PRIV-09: the test shows that a grant in use is one the account carries.
+  A grant newly established at the destination, and an account that says
+  narrowed, are not run by a node; `rebind::compare` is tested for them in
+  `core/migration/tests/rules.rs`.
+
 ## Cases bound to the package and to ownership
 
 These cases run today as tests of the reference implementation, under the
@@ -248,10 +300,8 @@ Three of these cases are covered with a limit:
 
 ## Cases that wait
 
-| Case | Bound to | Waits for |
-| --- | --- | --- |
-| N-RBK-05, N-RBK-06, N-PRIV-04, N-PRIV-06, N-PRIV-07, N-PRIV-09, N-EXF-02, N-EXF-03, N-RPL-08 | migration | The migration machinery is there (`migration/`, `adapters/reference`); each case needs its own setup: a destination statement, approvals bound to what they depend on, the authority's account of grants (I.6b, 13d) |
-
-Of the 74 cases in the catalogue, 65 run: 35 in this suite (15 bound to the
-journal, 20 to migration), 30 beside the crates they test (N-RBK-01 and
-N-FLT-02 are counted once). 9 wait, all bound to migration.
+None. Each of the 74 cases in the catalogue has a running test: 44 in this
+suite (15 bound to the journal, 29 to migration), 30 beside the crates they
+test (N-RBK-01 and N-FLT-02 are counted once). A case marked "Runs, with a
+limit" is tested for the part its limit leaves, and the limit says what is
+not shown; a case with a test is not thereby a case fully covered.

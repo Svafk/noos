@@ -1193,14 +1193,17 @@ impl<R: Read, W: Write> Node<R, W> {
     /// `package`. Returns the epoch the handover moved to.
     fn migrate(&mut self, destination: &Destination, package: &Path) -> Result<u64, Failure> {
         // Step 1 (PAS-0003 §3.1), before anything of the migration is
-        // written: a refusal leaves the agent as it was.
-        pas_migration::admit(
+        // written: a refusal leaves the agent as it was, with its state
+        // saved, so that the source can be started again.
+        if let Err(refused) = pas_migration::admit(
             &self.config.allowed,
             destination,
             self.config.statement.as_deref(),
             &self.state,
-        )
-        .map_err(Failure::NotAdmitted)?;
+        ) {
+            self.snapshot()?;
+            return Err(Failure::NotAdmitted(refused));
+        }
         let state = self.state.to_bytes();
         self.save_state()?;
         self.pause(Stop::Quiescence)?;

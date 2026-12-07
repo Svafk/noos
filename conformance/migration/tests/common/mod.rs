@@ -60,6 +60,7 @@ pub const REFUSED: i32 = 2;
 pub const NEEDS_HUMAN: i32 = 3;
 pub const AUTHORITY: i32 = 4;
 pub const STOPPED: i32 = 5;
+pub const NOT_ADMITTED: i32 = 6;
 /// The status this harness gives a node it killed.
 pub const KILLED: i32 = -1;
 
@@ -181,6 +182,15 @@ pub fn is_erp_call(call: &Call, tool: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `call` asks the authority to begin a handover.
+pub fn begins_handover(call: &Call) -> bool {
+    let Call::Lease(bytes) = call else {
+        return false;
+    };
+    let (request, _) = Request::parse(bytes).unwrap();
+    matches!(request.operation, Operation::BeginHandover { .. })
 }
 
 /// Replaces a call of the node before the testbed answers it.
