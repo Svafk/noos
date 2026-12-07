@@ -675,15 +675,19 @@ impl<R: Read, W: Write> Node<R, W> {
         if !required {
             return Ok(());
         }
-        // The first reason is kept: with one approval of the step, as the
-        // example has, it is the reason that approval does not cover.
+        // The reason given is that of the step's own approval, the first
+        // of them; an approval of another step gives the reason only when
+        // the step has none.
         let mut why = None;
+        let mut elsewhere = None;
         for approval in &self.state.execution.approvals {
             match pas_migration::usable(&self.state, approval, call, step, key, now) {
                 Ok(()) => return Ok(()),
-                Err(reason) => why = why.or(Some(reason)),
+                Err(reason) if approval.step == step => why = why.or(Some(reason)),
+                Err(reason) => elsewhere = elsewhere.or(Some(reason)),
             }
         }
+        let why = why.or(elsewhere);
         Err(Failure::NeedsHuman(match why {
             Some(reason) => format!("{reason}: {} is not made", call.tool.0),
             None => format!("no approval of this call of {}", call.tool.0),

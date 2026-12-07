@@ -209,7 +209,9 @@ state changed before the checkpoint.
 
 Five of these are covered with a limit:
 
-- N-RBK-06: the journal and the state are tested. The tool half of
+- N-RBK-06: the journal and the state are tested, with a store that holds
+  the same agent's journal from a run that went further. A store that
+  holds another agent's journal is not run. The tool half of
   PAS-0003, section 3.2, a destination that offers a tool only with another
   schema, is not: the test world's tools have one schema each, and
   `pas-node` does not compare schema digests with its environment.
