@@ -72,3 +72,54 @@ pub fn bound(carried: &Grant, offered: Option<&Grant>) -> Grant {
     };
     bound
 }
+
+/// The destination's decision at step 12 compared with the account of
+/// grants the authority kept for the handover (PAS-0003 §5, N-PRIV-09). The
+/// result has one disposition per grant of `own`, in its order; a
+/// credential may be requested under a grant only if its result is
+/// carried, narrowed or new.
+///
+/// `own` is the destination's decision: for each grant of the state,
+/// carried, narrowed or ended (a grant narrowed by [`bound`] and journaled
+/// as a child grant is listed under the carried grant's identifier, as
+/// narrowed); and, as new, each grant that a grant entry of the new epoch
+/// establishes and the state did not hold.
+///
+/// - A grant the account does not list, or lists as ended, is ended.
+/// - A grant both sides carry or narrow gets the lower of the two, carried
+///   being above narrowed: the destination may hold less than the account
+///   says, never more. The account does not say to what a grant was
+///   narrowed, so a result of narrowed for a grant the destination would
+///   carry unchanged does not let it use the grant as it is: it uses only a
+///   narrower grant it has journaled itself (by [`bound`], from what the
+///   issuer offers), and without one it treats the grant as ended.
+/// - A new grant is new only if the account lists it as new; any other
+///   pairing with new is ended.
+/// - A grant the account lists more than once is ended: an account that
+///   says two things of a grant authorises neither.
+pub fn compare(
+    account: &[(u32, Disposition)],
+    own: &[(GrantId, Disposition)],
+) -> Vec<(GrantId, Disposition)> {
+    own.iter()
+        .map(|&(grant, mine)| {
+            let mut listed = account.iter().filter(|(id, _)| *id == grant.0);
+            let theirs = match (listed.next(), listed.next()) {
+                (Some(&(_, theirs)), None) => theirs,
+                _ => Disposition::Ended,
+            };
+            (grant, lower(mine, theirs))
+        })
+        .collect()
+}
+
+/// The lower of two dispositions of the same grant.
+fn lower(mine: Disposition, theirs: Disposition) -> Disposition {
+    use Disposition::{Carried, Ended, Narrowed, New};
+    match (mine, theirs) {
+        (Carried, Carried) => Carried,
+        (Carried | Narrowed, Carried | Narrowed) => Narrowed,
+        (New, New) => New,
+        _ => Ended,
+    }
+}

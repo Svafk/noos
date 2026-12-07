@@ -432,6 +432,9 @@ impl Testbed {
                 Reply::Offered(self.erp.offer_for(capability).as_ref().map(codec::encode))
             }
             Call::Model { step, facts } => self.model.ask(*step, facts),
+            Call::Account(agent) => {
+                Reply::Account(self.authority.account(agent).map(<[_]>::to_vec))
+            }
         }
     }
 

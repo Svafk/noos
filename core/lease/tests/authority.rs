@@ -14,9 +14,9 @@ use pas_journal::chain::{self, MAX_ENTRY_LEN};
 use pas_journal::entry::Body;
 use pas_journal::envelope::{self, Signer};
 use pas_journal::journal::{self, Journal, verify};
-use pas_lease::authority::{Outcome, Refusal, State};
+use pas_lease::authority::{MAX_ACCOUNT, Outcome, Refusal, State};
 use pas_lease::holder::Holder;
-use pas_lease::request::{Entries, Grants, Operation, Request};
+use pas_lease::request::{Disposition, Entries, Grants, Operation, Request};
 use pas_model::Timestamp;
 
 #[test]
@@ -582,4 +582,134 @@ fn a_holder_stops_acting_before_its_lease_expires() {
     // A renewal sent earlier does not move the window back.
     holder.renewed(Timestamp(10_000));
     assert!(holder.may_act(Timestamp(40_000)));
+}
+
+/// The account of an accepted begin handover is kept beside the record,
+/// unchanged, through the destination's activation and renewals
+/// (`ownership.md`, section 4.2).
+#[test]
+fn the_account_of_a_handover_is_kept_until_the_epoch_changes() {
+    let (mut authority, mut journal) = running();
+    assert_eq!(authority.account(&AGENT), None);
+    hand_over(&mut authority, &mut journal);
+    assert_eq!(authority.account(&AGENT), Some(GRANTS));
+
+    activate(&mut authority, &destination_key(), 2, DESTINATION, 4_000);
+    let first = append(&mut journal, &destination_key(), Body::Message(CONTENT));
+    renew(
+        &mut authority,
+        &destination_key(),
+        2,
+        DESTINATION,
+        &[&first],
+        5_000,
+    )
+    .unwrap();
+    assert_eq!(authority.account(&AGENT), Some(GRANTS));
+    assert_eq!(authority.account(&pas_model::AgentId([0; 32])), None);
+
+    // The next handover replaces it with its own.
+    let transfer = append(
+        &mut journal,
+        &destination_key(),
+        Body::LeaseTransfer {
+            to: Signer::public_key(&source_key()),
+            epoch: 3,
+        },
+    );
+    let next: &[(u32, Disposition)] = &[(1, Disposition::Narrowed)];
+    let back = request(
+        &destination_key(),
+        2,
+        6_000,
+        Operation::BeginHandover {
+            instance: DESTINATION,
+            entries: Entries::List(&[&transfer]),
+            grants: Grants::List(next),
+        },
+    );
+    assert!(matches!(
+        submit(&mut authority, &back, 6_000),
+        Ok(Outcome::HandoverBegun { .. })
+    ));
+    assert_eq!(authority.account(&AGENT), Some(next));
+}
+
+/// An abort changes the epoch, so the account of the handover is dropped.
+#[test]
+fn an_abort_drops_the_account() {
+    let (mut authority, mut journal) = running();
+    hand_over(&mut authority, &mut journal);
+    let abort = request(
+        &source_key(),
+        2,
+        5_000,
+        Operation::Abort { instance: SOURCE },
+    );
+    certified(&mut authority, &abort, 5_000);
+    assert_eq!(authority.account(&AGENT), None);
+}
+
+/// A takeover after a handover that was never completed drops the account.
+#[test]
+fn a_takeover_drops_the_account() {
+    let (mut authority, mut journal) = running();
+    hand_over(&mut authority, &mut journal);
+    let deadline = 3_000 + HANDOVER;
+    let takeover = request(
+        &principal_key(),
+        2,
+        deadline,
+        Operation::TakeOver {
+            writer: Signer::public_key(&key(0x0d)),
+            deadline: Timestamp(deadline + HANDOVER),
+        },
+    );
+    let (outcome, _) = certified(&mut authority, &takeover, deadline);
+    assert!(matches!(outcome, Outcome::TakenOver { epoch: 3, .. }));
+    assert_eq!(authority.account(&AGENT), None);
+}
+
+/// An account longer than the authority keeps is refused, and the record
+/// is unchanged; one of exactly the bound is accepted.
+#[test]
+fn an_account_longer_than_the_bound_is_refused() {
+    let (mut authority, mut journal) = running();
+    let before = *authority.inspect(&AGENT).unwrap();
+    let transfer = append(
+        &mut journal,
+        &source_key(),
+        Body::LeaseTransfer {
+            to: Signer::public_key(&destination_key()),
+            epoch: 2,
+        },
+    );
+    let grants: Vec<(u32, Disposition)> = (0..=MAX_ACCOUNT as u32)
+        .map(|grant| (grant, Disposition::Carried))
+        .collect();
+    let handover = |grants: &[(u32, Disposition)]| {
+        request(
+            &source_key(),
+            1,
+            3_000,
+            Operation::BeginHandover {
+                instance: SOURCE,
+                entries: Entries::List(&[&transfer]),
+                grants: Grants::List(grants),
+            },
+        )
+    };
+    assert_eq!(
+        submit(&mut authority, &handover(&grants), 3_000),
+        Err(Refusal::AccountTooLong { max: MAX_ACCOUNT })
+    );
+    assert_eq!(*authority.inspect(&AGENT).unwrap(), before);
+    assert_eq!(authority.account(&AGENT), None);
+
+    let bound = &grants[..MAX_ACCOUNT];
+    assert!(matches!(
+        submit(&mut authority, &handover(bound), 3_000),
+        Ok(Outcome::HandoverBegun { .. })
+    ));
+    assert_eq!(authority.account(&AGENT), Some(bound));
 }

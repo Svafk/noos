@@ -144,6 +144,7 @@ const fn authority_refusal(refused: &wire::Refused) -> &'static str {
         Refused::EpochExhausted => "epoch-exhausted",
         Refused::Certificate => "certificate",
         Refused::InvalidKey => "invalid-key",
+        Refused::AccountTooLong => "account-too-long",
         Refused::Unknown(_) => "unknown",
         Refused::UnknownOutcome(_) => "unknown-outcome",
     }

@@ -196,7 +196,11 @@ source fences itself, the destination verifies the package, then activates.
    record. It is not a field of the record of section 2: the record keeps
    its form, and how the account is asked for is the authority's interface,
    which this document does not specify. The account is dropped when the
-   epoch changes again: by an abort, a takeover or the next handover.
+   epoch changes again: by an abort, a takeover or the next handover. An
+   authority may bound the length of the account it keeps and refuse a
+   begin handover whose account is longer; the reference authority in
+   `core/lease` keeps at most 32 grants. That is a limit of the
+   implementation, not of the format.
    Comparing it with the grants of the state is the destination's
    (PAS-0003, section 5).
 3. **Activate.** The destination, after it has verified the package against
@@ -436,8 +440,7 @@ not package an earlier point of the journal.
   authority keeps it (section 4.2) and does not compare it with the state.
   How the source and the destination each decide the disposition of a
   grant, and how the destination compares its decision with the account, is
-  PAS-0003, section 5. The reference authority in `core/lease` does not
-  keep the account yet.
+  PAS-0003, section 5.
 - A gateway that keeps nonces per epoch refuses every request of a holder
   that has used up its capacity until the epoch changes. A real gateway
   would bound the nonces it keeps by time: a timestamp in the request,

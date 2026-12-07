@@ -12,11 +12,12 @@ use pas_conformance_testbed::wire::{
 use pas_conformance_testbed::{Approver, Authority, Clock, Erp, Fault, Testbed, serve};
 use pas_journal::certificate;
 use pas_journal::chain::{self, Position};
+use pas_journal::entry::{Body, Entry, Header};
 use pas_journal::envelope::{self, Signer};
 use pas_lease::authority::{Outcome, Refusal, State};
 use pas_lease::gateway::{CredentialRequest, GatewayId};
 use pas_lease::holder::Holder;
-use pas_lease::request::{self, Instance, Operation, Request};
+use pas_lease::request::{self, Disposition, Instance, Operation, Request};
 use pas_model::agent::PrincipalId;
 use pas_model::authority::{Binding, CredentialRef, Grant, GrantId, ToolId};
 use pas_model::effect::ToolCall;
@@ -146,6 +147,7 @@ fn every_refusal() -> Vec<Refusal> {
         Refusal::EpochExhausted,
         Refusal::Certificate(certificate::Error::Fields),
         Refusal::InvalidKey,
+        Refusal::AccountTooLong { max: 32 },
     ];
     // A new kind of refusal fails to compile here until it is listed above
     // and given a code.
@@ -168,7 +170,8 @@ fn every_refusal() -> Vec<Refusal> {
             | Refusal::WrongEntry
             | Refusal::EpochExhausted
             | Refusal::Certificate(_)
-            | Refusal::InvalidKey => {}
+            | Refusal::InvalidKey
+            | Refusal::AccountTooLong { .. } => {}
         }
     }
     refusals
@@ -187,7 +190,7 @@ fn every_refusal_survives_the_wire_with_its_own_code() {
     }
     codes.sort_unstable();
     codes.dedup();
-    assert_eq!(codes.len(), 18);
+    assert_eq!(codes.len(), 19);
     assert_eq!(Refused::from(&Refusal::InvalidKey), Refused::InvalidKey);
 }
 
@@ -338,12 +341,96 @@ fn calls_survive_the_wire() {
             step: 0,
             facts: vec![],
         },
+        Call::Account(AGENT),
     ] {
         assert_eq!(Call::decode(&call.encode()).unwrap(), call);
     }
-    for reply in [Reply::Offered(None), Reply::Offered(Some(vec![8; 12]))] {
+    for reply in [
+        Reply::Offered(None),
+        Reply::Offered(Some(vec![8; 12])),
+        Reply::Account(None),
+        Reply::Account(Some(vec![])),
+        Reply::Account(Some(vec![
+            (1, Disposition::Carried),
+            (2, Disposition::Narrowed),
+            (u32::MAX, Disposition::Ended),
+            (4, Disposition::New),
+        ])),
+    ] {
         assert_eq!(round_trip(&reply), reply);
     }
+    // A disposition this version does not know is not understood.
+    let unknown = frame(|e| {
+        e.array(2)?;
+        e.u64(10)?;
+        e.array(1)?;
+        e.array(2)?;
+        e.u64(1)?;
+        e.u64(9)
+    });
+    assert!(Reply::decode(&unknown).is_err());
+}
+
+/// The authority's account of a handover is read as the source sent it,
+/// and none before a handover.
+#[test]
+fn the_account_of_a_handover_is_read_from_the_authority() {
+    let clock = Clock::new(1_000);
+    let mut testbed = testbed(&clock);
+    activated(&mut testbed);
+    assert_eq!(
+        round_trip(&testbed.handle(&Call::Account(AGENT))),
+        Reply::Account(None)
+    );
+
+    // The first entry of the journal fences the writer: a lease transfer to
+    // the destination in epoch 2.
+    let genesis = Position::genesis(AGENT, Signer::public_key(&writer()), 1);
+    let transfer = Entry {
+        header: Header {
+            journal: AGENT,
+            seq: genesis.seq,
+            prev: genesis.prev,
+            epoch: 1,
+            at: clock.now(),
+        },
+        body: Body::LeaseTransfer {
+            to: Signer::public_key(&key(0x0d)),
+            epoch: 2,
+        },
+    };
+    let mut scratch = [0u8; 1024];
+    let mut out = [0u8; 1024];
+    let length = transfer.seal(&writer(), &mut scratch, &mut out).unwrap();
+    let account = [
+        (1, Disposition::Carried),
+        (2, Disposition::Ended),
+        (3, Disposition::Narrowed),
+    ];
+    let reply = testbed.handle(&lease(
+        &writer(),
+        clock.now().0 + 1,
+        Operation::BeginHandover {
+            instance: INSTANCE,
+            entries: request::Entries::List(&[&out[..length]]),
+            grants: request::Grants::List(&account),
+        },
+    ));
+    assert!(matches!(
+        reply,
+        Reply::Accepted {
+            outcome: Outcome::HandoverBegun { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        round_trip(&testbed.handle(&Call::Account(AGENT))),
+        Reply::Account(Some(account.to_vec()))
+    );
+    assert_eq!(
+        testbed.handle(&Call::Account(AgentId([0; 32]))),
+        Reply::Account(None)
+    );
 }
 
 /// A lookup that cannot be answered fails once and then answers again.

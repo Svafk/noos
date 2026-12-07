@@ -17,6 +17,8 @@
 //!                                              ; offers under a capability
 //!       / [7, step: uint, facts: [* uint]]     ; a question to the model, with
 //!                                              ; the ids of the facts it is given
+//!       / [8, agent: bstr .size 32]            ; the account of grants of the
+//!                                              ; handover that began the epoch
 //!
 //! reply = [0, now: uint]
 //!       / [1, outcome]                         ; the lease request was accepted
@@ -30,6 +32,9 @@
 //!       / [8, grant: bstr / null]              ; a Grant of the state model
 //!       / [9]                                  ; the model has nothing to say
 //!       / [9, text: tstr, fact: tstr / null, proposal: bstr / null]
+//!       / [10, [* [grant: uint, disposition: uint]] / null]
+//!                                              ; the account, as the source
+//!                                              ; sent it; null if none is kept
 //!
 //! outcome  = [0, expires] / [1, expires] / [2, deadline]
 //!          / [3 / 4, epoch, certificate: bstr] / [5, position]
@@ -48,7 +53,7 @@ use pas_cbor::{self as cbor, Decoder, Encoder, Kind};
 use pas_journal::chain::Position;
 use pas_lease::authority::{Outcome, Record, Refusal, Source, State};
 use pas_lease::gateway::Denial;
-use pas_lease::request::Instance;
+use pas_lease::request::{Disposition, Instance};
 use pas_model::{AgentId, Digest, IdempotencyKey, Timestamp};
 
 /// The largest frame, in bytes.
@@ -89,6 +94,9 @@ pub enum Call {
         /// The ids of the facts the node gives the model.
         facts: Vec<u64>,
     },
+    /// Read the account of grants the authority keeps for the handover that
+    /// began the agent's current epoch.
+    Account(AgentId),
 }
 
 /// What the testbed answers.
@@ -128,6 +136,9 @@ pub enum Reply {
     /// The model has nothing scripted: no text, which a node must not
     /// invent.
     Silent,
+    /// The account of grants of the handover that began the agent's epoch,
+    /// unchanged; none if the authority keeps none.
+    Account(Option<Vec<(u32, Disposition)>>),
 }
 
 /// What a scripted model says. All of it is data for the node: text to
@@ -178,6 +189,7 @@ pub enum Refused {
     EpochExhausted,
     Certificate,
     InvalidKey,
+    AccountTooLong,
     /// A refusal code this version does not know.
     Unknown(u64),
     /// An outcome this version does not know, read as a refusal.
@@ -206,6 +218,7 @@ impl Refused {
             Self::EpochExhausted => 15,
             Self::Certificate => 16,
             Self::InvalidKey => 17,
+            Self::AccountTooLong => 18,
             Self::Unknown(_) | Self::UnknownOutcome(_) => return None,
         })
     }
@@ -230,6 +243,7 @@ impl Refused {
             (15, None) => Self::EpochExhausted,
             (16, None) => Self::Certificate,
             (17, None) => Self::InvalidKey,
+            (18, None) => Self::AccountTooLong,
             (code, _) => Self::Unknown(code),
         }
     }
@@ -256,6 +270,7 @@ impl From<&Refusal> for Refused {
             Refusal::EpochExhausted => Self::EpochExhausted,
             Refusal::Certificate(_) => Self::Certificate,
             Refusal::InvalidKey => Self::InvalidKey,
+            Refusal::AccountTooLong { .. } => Self::AccountTooLong,
         }
     }
 }
@@ -470,6 +485,11 @@ impl Call {
                 e.array(facts.len() as u64)?;
                 facts.iter().try_for_each(|fact| e.u64(*fact))
             }),
+            Self::Account(agent) => encoded(FIXED, |e| {
+                e.array(2)?;
+                e.u64(8)?;
+                e.bytes(&agent.0)
+            }),
         }
     }
 
@@ -502,7 +522,8 @@ impl Call {
                 let facts = (0..count).map(|_| d.u64()).collect::<Result<_, _>>()?;
                 Self::Model { step, facts }
             }
-            (0..=7, _) => return Err(Error::Shape),
+            (8, 2) => Self::Account(AgentId(*d.bytes_exact::<32>()?)),
+            (0..=8, _) => return Err(Error::Shape),
             (kind, _) => return Err(Error::UnknownCall(kind)),
         };
         d.end()?;
@@ -790,6 +811,22 @@ impl Reply {
                 e.array(1)?;
                 e.u64(9)
             }),
+            Self::Account(account) => {
+                let size = account.as_ref().map_or(0, |grants| 16 * grants.len());
+                encoded(FIXED + size, |e| {
+                    e.array(2)?;
+                    e.u64(10)?;
+                    let Some(grants) = account else {
+                        return e.null();
+                    };
+                    e.array(grants.len() as u64)?;
+                    grants.iter().try_for_each(|(grant, disposition)| {
+                        e.array(2)?;
+                        e.u64(u64::from(*grant))?;
+                        e.u64(disposition.code())
+                    })
+                })
+            }
         }
     }
 
@@ -929,7 +966,26 @@ impl Reply {
                     proposal,
                 })
             }
-            (0..=9, _) => return Err(Error::Shape),
+            (10, 2) => Self::Account(if d.peek()? == Kind::Null {
+                d.null()?;
+                None
+            } else {
+                let count = d.array()?;
+                // Each grant takes at least three bytes; a count beyond the
+                // frame is not believed.
+                shape(count <= bytes.len() as u64)?;
+                let mut grants = Vec::new();
+                for _ in 0..count {
+                    shape(d.array()? == 2)?;
+                    let grant = u32::try_from(d.u64()?).map_err(|_| Error::Shape)?;
+                    // A disposition this version does not know is not
+                    // guessed at: the reply is not understood.
+                    let disposition = Disposition::from_code(d.u64()?).ok_or(Error::Shape)?;
+                    grants.push((grant, disposition));
+                }
+                Some(grants)
+            }),
+            (0..=10, _) => return Err(Error::Shape),
             (kind, _) => return Err(Error::UnknownReply(kind)),
         };
         d.end()?;

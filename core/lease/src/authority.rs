@@ -16,10 +16,53 @@ use pas_journal::entry::Body;
 use pas_journal::envelope::{self, KEY_LEN, Signer};
 use pas_model::{AgentId, Timestamp};
 
-use crate::request::{self, CONTEXT_LEASE_REQUEST, Entries, Instance, Operation, Request};
+use crate::request::{
+    self, CONTEXT_LEASE_REQUEST, Disposition, Entries, Grants, Instance, Operation, Request,
+};
 
 /// The largest signed certificate, in bytes.
 pub const MAX_CERTIFICATE_LEN: usize = 256;
+
+/// The most grants the account of one handover may list. It is a limit of
+/// this authority, which does not allocate, not of the format: a begin
+/// handover whose account is longer is refused with
+/// [`Refusal::AccountTooLong`].
+pub const MAX_ACCOUNT: usize = 32;
+
+/// The account of grants of an accepted begin handover, kept beside the
+/// record (`ownership.md`, section 4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Account {
+    /// The epoch the handover began.
+    epoch: u64,
+    /// How many of `grants` are listed.
+    len: usize,
+    /// The grants and their dispositions, in the order of the request.
+    grants: [(u32, Disposition); MAX_ACCOUNT],
+}
+
+impl Account {
+    fn new(epoch: u64, grants: Grants<'_>) -> Result<Self, Refusal> {
+        let mut account = Self {
+            epoch,
+            len: 0,
+            grants: [(0, Disposition::Ended); MAX_ACCOUNT],
+        };
+        for grant in grants.iter() {
+            let slot = account
+                .grants
+                .get_mut(account.len)
+                .ok_or(Refusal::AccountTooLong { max: MAX_ACCOUNT })?;
+            *slot = grant;
+            account.len += 1;
+        }
+        Ok(account)
+    }
+
+    fn grants(&self) -> &[(u32, Disposition)] {
+        &self.grants[..self.len]
+    }
+}
 
 /// Who held the lease before a handover, and alone may abort it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +180,12 @@ pub enum Refusal {
     Certificate(certificate::Error),
     /// A key the request names is not a valid Ed25519 public key.
     InvalidKey,
+    /// The account of grants of a begin handover lists more grants than
+    /// this authority keeps.
+    AccountTooLong {
+        /// The most grants an account may list.
+        max: usize,
+    },
 }
 
 impl core::fmt::Display for Refusal {
@@ -162,6 +211,9 @@ impl core::fmt::Display for Refusal {
             Self::EpochExhausted => f.write_str("epochs exhausted"),
             Self::Certificate(error) => write!(f, "certificate: {error}"),
             Self::InvalidKey => f.write_str("not a valid public key"),
+            Self::AccountTooLong { max } => {
+                write!(f, "account of grants lists more than {max} grants")
+            }
         }
     }
 }
@@ -221,6 +273,9 @@ pub struct Authority<S, const AGENTS: usize> {
     term: u64,
     handover: u64,
     records: [Option<Record>; AGENTS],
+    /// The account of the record in the same slot, while its epoch is the
+    /// one the handover began.
+    accounts: [Option<Account>; AGENTS],
 }
 
 impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
@@ -233,6 +288,7 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
             term,
             handover,
             records: [None; AGENTS],
+            accounts: [None; AGENTS],
         }
     }
 
@@ -253,12 +309,13 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
         if self.inspect(&genesis.journal).is_some() {
             return Err(Refusal::AlreadyRegistered);
         }
-        let slot = self
+        let index = self
             .records
-            .iter_mut()
-            .find(|slot| slot.is_none())
+            .iter()
+            .position(Option::is_none)
             .ok_or(Refusal::Full)?;
-        *slot = Some(Record {
+        self.accounts[index] = None;
+        self.records[index] = Some(Record {
             epoch: genesis.epoch,
             writer: genesis.writer,
             head: Position {
@@ -283,6 +340,26 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
             .find(|record| record.head.journal == *journal)
     }
 
+    /// The account of grants of the begin handover that began the current
+    /// epoch of `journal`, unchanged, in the order the source listed it.
+    /// None if the agent is unknown or its epoch did not begin with a
+    /// handover: the account is dropped when the epoch changes again, by an
+    /// abort, a takeover or the next handover.
+    pub fn account(&self, journal: &AgentId) -> Option<&[(u32, Disposition)]> {
+        let index = self.slot(journal)?;
+        let record = self.records[index].as_ref()?;
+        self.accounts[index]
+            .as_ref()
+            .filter(|account| account.epoch == record.epoch)
+            .map(Account::grants)
+    }
+
+    fn slot(&self, journal: &AgentId) -> Option<usize> {
+        self.records
+            .iter()
+            .position(|slot| slot.is_some_and(|record| record.head.journal == *journal))
+    }
+
     /// Checks and applies a signed request at `now`, by the authority's
     /// clock. A certificate, if one is issued, is written to `out`, which
     /// must hold [`MAX_CERTIFICATE_LEN`] bytes.
@@ -295,14 +372,12 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
         out: &mut [u8],
     ) -> Result<Outcome, Refusal> {
         let (request, unverified) = Request::parse(bytes).map_err(Refusal::Request)?;
-        let slot = self
-            .records
-            .iter_mut()
-            .flatten()
-            .find(|record| record.head.journal == request.journal)
-            .ok_or(Refusal::UnknownAgent)?;
-        let mut record = *slot;
+        let index = self.slot(&request.journal).ok_or(Refusal::UnknownAgent)?;
+        let mut record = self.records[index].ok_or(Refusal::UnknownAgent)?;
         let mut child = None;
+        // Kept unless the operation changes the epoch: then the new account,
+        // or none.
+        let mut account = self.accounts[index];
 
         // A former holder learns that it was superseded, whatever key it
         // signs with. The epoch is not secret: every gateway reveals it too.
@@ -362,7 +437,9 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
             }
 
             Operation::BeginHandover {
-                instance, entries, ..
+                instance,
+                entries,
+                grants,
             } => {
                 holder(&record, &instance, request.at)?;
                 let (head, handover) = self.follow(&record, entries)?;
@@ -370,6 +447,7 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
                 if !handover || Some(epoch) != record.epoch.checked_add(1) {
                     return Err(Refusal::WrongEntry);
                 }
+                account = Some(Account::new(epoch, grants)?);
                 let deadline = later(now, self.handover);
                 record.state = State::Pending {
                     deadline,
@@ -400,6 +478,7 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
                     self.certify(&record, epoch, source.writer, Reason::Abort, out)?;
                 record.epoch = epoch;
                 record.writer = source.writer;
+                account = None;
                 record.state = State::Active {
                     instance,
                     expires: later(now, self.term),
@@ -423,6 +502,7 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
                 let certificate = self.certify(&record, epoch, writer, Reason::Takeover, out)?;
                 record.epoch = epoch;
                 record.writer = writer;
+                account = None;
                 record.state = State::Pending {
                     deadline,
                     source: None,
@@ -465,16 +545,13 @@ impl<S: Signer, const AGENTS: usize> Authority<S, AGENTS> {
             }
         };
 
-        *self
-            .records
-            .iter_mut()
-            .flatten()
-            .find(|slot| slot.head.journal == request.journal)
-            .ok_or(Refusal::UnknownAgent)? = record;
+        self.records[index] = Some(record);
+        self.accounts[index] = account;
         if let Some(child) = child
-            && let Some(slot) = self.records.iter_mut().find(|slot| slot.is_none())
+            && let Some(free) = self.records.iter().position(Option::is_none)
         {
-            *slot = Some(child);
+            self.records[free] = Some(child);
+            self.accounts[free] = None;
         }
         Ok(outcome)
     }

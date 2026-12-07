@@ -9,7 +9,11 @@
 //! - [`import`]: the verified journal written into an empty store;
 //! - [`reconcile`]: one decision per open intent, by its class (step 13);
 //! - [`rebind`]: one disposition per grant (steps 5 and 12), and the bound
-//!   of a carried grant by what the destination's environment offers.
+//!   of a carried grant by what the destination's environment offers, and
+//!   the comparison with the authority's account (step 12);
+//! - [`destination`]: the destination statement and the checks of step 1
+//!   (section 3.1);
+//! - [`approval`]: whether an approval covers a call (section 6.1).
 //!
 //! Every function here is pure or reaches storage only through the
 //! journal's `Store` trait. Nothing is called, sent or read from a clock:
@@ -23,13 +27,17 @@
 extern crate alloc;
 
 pub mod accept;
+pub mod approval;
+pub mod destination;
 pub mod import;
 pub mod rebind;
 pub mod reconcile;
 pub mod suspend;
 
 pub use accept::{Accepted, accept};
+pub use approval::usable;
+pub use destination::{Statement, admit};
 pub use import::import;
-pub use rebind::{bound, rebind};
+pub use rebind::{bound, compare, rebind};
 pub use reconcile::{Absent, Decision, decide, reconcile};
 pub use suspend::{Suspended, suspend};
