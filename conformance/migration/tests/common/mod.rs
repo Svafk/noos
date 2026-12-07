@@ -562,6 +562,10 @@ pub fn check_completed(world: &World, package: [u8; 16]) {
 
 /// The state the destination kept last: the one it saved at the end, or,
 /// if it stopped before, the snapshot it wrote before its last call.
+///
+/// The snapshot is current only while every stop comes after a call: a stop
+/// added straight after a state change, with no call in between, would read a
+/// state one entry behind here.
 pub fn final_state(world: &World) -> State {
     let dir = world.path("destination");
     if let Ok(bytes) = fs::read(dir.join("state")) {
