@@ -14,19 +14,13 @@ use enterprise_procurement::{Point, SUBMIT_KEY, state};
 use pas_conformance_testbed::wire::Call;
 use pas_conformance_testbed::{Authority, Fault, Testbed};
 use pas_journal::chain::MAX_ENTRY_LEN;
-use pas_journal::envelope;
 use pas_journal::envelope::Signer;
 use pas_journal::journal::Journal;
-use pas_journal::store::{Index, Store};
-use pas_lease::request::{Entries, Operation, Request};
-use pas_model::State;
 use pas_model::authority::{Grant, ToolId};
 use pas_model::effect::EffectStatus;
 use pas_model::{JournalSeq, Timestamp};
-use pas_package::format::{self, SectionEntry};
 use pas_package::records::{Decoded, records};
-use pas_package::{Manifest, SectionKind, Verified};
-use pas_runtime_reference::keys::{OsRng, genesis, random16, sha256, source};
+use pas_runtime_reference::keys::genesis;
 
 /// `--class` for the submission.
 fn submit_as(class: &str) -> Vec<String> {
@@ -179,84 +173,6 @@ fn n_dup_07_the_recovered_identifier_is_the_one_the_next_step_uses() {
     assert_eq!(made, audit.digest());
 }
 
-/// A journal held in memory, to sign entries after those of another.
-#[derive(Default)]
-struct VecStore(Vec<Vec<u8>>);
-
-impl Store for VecStore {
-    type Error = ();
-
-    fn len(&self) -> Result<u64, ()> {
-        Ok(self.0.len() as u64)
-    }
-
-    fn read<'b>(&self, seq: u64, buffer: &'b mut [u8]) -> Result<Option<&'b [u8]>, ()> {
-        let Some(entry) = self.0.get(seq as usize) else {
-            return Ok(None);
-        };
-        let target = buffer.get_mut(..entry.len()).ok_or(())?;
-        target.copy_from_slice(entry);
-        Ok(Some(target))
-    }
-
-    fn append(&mut self, seq: u64, bytes: &[u8], _: &Index) -> Result<(), ()> {
-        if seq != self.0.len() as u64 {
-            return Err(());
-        }
-        self.0.push(bytes.to_vec());
-        Ok(())
-    }
-}
-
-/// A package of `journal` and `state` as a faulty source would seal it:
-/// laid out, signed and encrypted as PAS-0002 says, without the check
-/// `pas_package::seal` makes of its own output.
-fn faulty_package(verified: &Verified, journal: &[Vec<u8>], state: &State) -> Vec<u8> {
-    let state = state.to_bytes();
-    let list: Vec<&[u8]> = journal.iter().map(Vec::as_slice).collect();
-    let artefacts: Vec<_> = verified
-        .artefacts
-        .iter()
-        .map(|(digest, bytes)| (*digest, bytes.as_slice()))
-        .collect();
-    let sections = [
-        (SectionKind::State, state),
-        (SectionKind::Journal, format::encode_byte_list(&list)),
-        (SectionKind::Artefacts, format::encode_artefacts(&artefacts)),
-    ];
-    let mut head = genesis(authority());
-    for bytes in journal {
-        head.accept(bytes).unwrap();
-    }
-    let to = destination().destination;
-    let manifest = Manifest {
-        journal: agent(),
-        genesis_writer: genesis(authority()).writer,
-        genesis_epoch: genesis(authority()).epoch,
-        head,
-        destination: to,
-        package_id: random16(),
-        created_at: verified.manifest.created_at,
-        checkpoint: verified.manifest.checkpoint,
-        sections: sections
-            .iter()
-            .map(|(kind, bytes)| SectionEntry {
-                kind: *kind,
-                length: bytes.len() as u64,
-                digest: sha256(bytes),
-            })
-            .collect(),
-    };
-    let payload = format::encode_manifest(&manifest);
-    let mut signed = vec![0u8; envelope::signed_len(payload.len()).unwrap()];
-    let length =
-        envelope::sign(&source(), format::CONTEXT_MANIFEST, &payload, &mut signed).unwrap();
-    signed.truncate(length);
-    let parts: Vec<&[u8]> = sections.iter().map(|(_, bytes)| bytes.as_slice()).collect();
-    let inner = format::encode_inner(&signed, &parts);
-    pas_package::seal::encrypt(&inner, &to.encryption, &mut OsRng).unwrap()
-}
-
 #[test]
 fn n_dup_08_a_state_with_an_effect_the_journal_does_not_announce_is_refused() {
     // An honest source, run once to learn its journal. The testbed is
@@ -300,47 +216,8 @@ fn n_dup_08_a_state_with_an_effect_the_journal_does_not_announce_is_refused() {
     // The faulty source hands over its own last entries, so the authority's
     // head is the package's.
     let world = World::new("unannounced");
-    let mut replaced = false;
-    let exit = world.run_rewriting(
-        Point::BeforeApproval,
-        &[],
-        &mut |call| {
-            let Call::Lease(bytes) = &call else {
-                return call;
-            };
-            let (request, _) = Request::parse(bytes).unwrap();
-            let Operation::BeginHandover {
-                instance,
-                grants,
-                entries: sent,
-            } = request.operation
-            else {
-                return call;
-            };
-            // The entries since the last renewal, ending with the checkpoint
-            // and the transfer: the same as the honest run's.
-            let sent: Vec<&[u8]> = sent.iter().collect();
-            let from = entries.len() - sent.len();
-            assert!(from <= checkpoint);
-            let honest: Vec<&[u8]> = entries[from..].iter().map(Vec::as_slice).collect();
-            assert_eq!(sent, honest);
-            let mine: Vec<&[u8]> = faulty[from..].iter().map(Vec::as_slice).collect();
-            replaced = true;
-            Call::Lease(lease_request(
-                &pas_runtime_reference::keys::source(),
-                request.epoch,
-                request.at,
-                Operation::BeginHandover {
-                    instance,
-                    entries: Entries::List(&mine),
-                    grants,
-                },
-            ))
-        },
-        &mut nothing,
-    );
+    let exit = world.run_handing_over(Point::BeforeApproval, &entries, checkpoint, &faulty);
     assert_eq!(exit.code, DONE, "source");
-    assert!(replaced);
     fs::write(
         world.path("claimed"),
         faulty_package(&verified, &faulty, &claimed),

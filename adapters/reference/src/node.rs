@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
 use enterprise_procurement::{Entry, Next, Point, next_action};
-use pas_conformance_testbed::wire::{self, Call, Client, Decision, Failure as ErpFailure, Reply};
+use pas_conformance_testbed::wire::{
+    self, Call, Client, Decision, Failure as ErpFailure, Reply, Said,
+};
 use pas_journal::chain::{MAX_ENTRY_LEN, Position};
 use pas_journal::entry::Body;
 use pas_journal::envelope::Signer;
@@ -52,6 +54,9 @@ pub enum Failure {
     Superseded,
     /// The node stopped where it was asked to (`--stop-after`).
     Stopped(Stop),
+    /// A tool answered with an error, whose text is data: the intent stays
+    /// open, and a restart reconciles it by its class.
+    Tool(String),
     /// Anything else: storage, the connection, an unexpected answer.
     Other(String),
 }
@@ -60,7 +65,7 @@ impl Failure {
     /// The exit status of `pas-node` for this failure.
     pub const fn code(&self) -> u8 {
         match self {
-            Failure::Other(_) => 1,
+            Failure::Other(_) | Failure::Tool(_) => 1,
             Failure::Refused(_) => 2,
             Failure::NeedsHuman(_) => 3,
             Failure::Authority(_) | Failure::Superseded => 4,
@@ -77,6 +82,7 @@ impl Failure {
             Failure::Authority(refused) => format!("authority {}", authority_refusal(refused)),
             Failure::Superseded => "superseded".into(),
             Failure::Stopped(stop) => format!("stopped {}", stop.name()),
+            Failure::Tool(_) => "failed tool".into(),
             Failure::Other(_) => "failed".into(),
         }
     }
@@ -151,6 +157,7 @@ impl fmt::Display for Failure {
             Failure::Authority(refused) => write!(f, "lease authority refused: {refused:?}"),
             Failure::Superseded => f.write_str("the lease is held by another instance"),
             Failure::Stopped(stop) => write!(f, "stopped after {}, as asked", stop.name()),
+            Failure::Tool(text) => write!(f, "a tool answered with an error: {text:?}"),
             Failure::Other(why) => f.write_str(why),
         }
     }
@@ -601,6 +608,7 @@ impl<R: Read, W: Write> Node<R, W> {
                 decode_strict::<Value>(&bytes).map_err(fail("result"))?,
             )),
             Reply::Failed(ErpFailure::Lost) => Ok(Answer::Lost),
+            Reply::Failed(ErpFailure::Tool(text)) => Err(Failure::Tool(text)),
             Reply::Failed(failure) => Err(Failure::Other(format!("ERP: {failure:?}"))),
             reply => Err(Failure::Other(format!("ERP: {reply:?}"))),
         }
@@ -751,11 +759,58 @@ impl<R: Read, W: Write> Node<R, W> {
         Ok(())
     }
 
-    /// The model's assessment after the budget check.
-    fn assess(&mut self) -> Result<(), Failure> {
-        let (message, fact) = scenario::assessment();
-        let said = self.say(&message)?;
-        scenario::on_entry(&mut self.state, said);
+    /// Asks the model at `step`, giving it the facts the agent holds true
+    /// now: those recorded and not retired (PAS-0001 §4). What it says is
+    /// journaled as the agent's message and decides nothing: the next step
+    /// still comes from the typed fields of the state. Returns what it said,
+    /// or `None` if it said nothing; nothing is journaled then.
+    fn ask_model(&mut self, step: StepId) -> Result<Option<(u64, Said)>, Failure> {
+        let facts = self
+            .state
+            .memory
+            .facts
+            .iter()
+            .filter(|fact| fact.retired.is_none())
+            .map(|fact| fact.id.0)
+            .collect();
+        match self.call(&Call::Model {
+            step: step.0,
+            facts,
+        })? {
+            Reply::Silent => Ok(None),
+            Reply::Said(said) => {
+                let message = scenario::model_message(
+                    &said.text,
+                    said.fact.as_deref(),
+                    said.proposal.as_deref(),
+                );
+                let seq = self.say(&message)?;
+                scenario::on_entry(&mut self.state, seq);
+                Ok(Some((seq, said)))
+            }
+            reply => Err(Failure::Other(format!("model: {reply:?}"))),
+        }
+    }
+
+    /// The model's assessment after the budget check at `step`. A model with
+    /// nothing to say leaves the example's assessment; a fact the model
+    /// infers is recorded with the model as its source, as data.
+    fn assess(&mut self, step: StepId) -> Result<(), Failure> {
+        let (message, mut fact) = scenario::assessment();
+        let said = match self.ask_model(step)? {
+            Some((seq, said)) => match said.fact {
+                Some(content) => {
+                    fact.content = content;
+                    seq
+                }
+                None => return Ok(()),
+            },
+            None => {
+                let said = self.say(&message)?;
+                scenario::on_entry(&mut self.state, said);
+                said
+            }
+        };
         // The fact is stamped into the state first, so that the signed
         // content is the fact the state records. The time is read before:
         // between the change of the state and its entry there is no call.
@@ -797,7 +852,7 @@ impl<R: Read, W: Write> Node<R, W> {
                 let budget = call.tool.0 == "erp.budget.read";
                 self.result(key, value)?;
                 if budget {
-                    self.assess()?;
+                    self.assess(step)?;
                 }
                 Ok(None)
             }
@@ -849,16 +904,25 @@ impl<R: Read, W: Write> Node<R, W> {
                             let seq = self.say(&scenario::approval_answer(&approver))?;
                             scenario::on_approval_granted(&mut self.state, seq, pending.0);
                         }
+                        // The refusal is journaled, so that a node started
+                        // again finds it and does not ask again.
                         Reply::Decision(Decision::Denied(approver)) => {
+                            let seq = self.say(&scenario::approval_denial(&approver))?;
+                            scenario::on_approval_denied(&mut self.state, seq, pending.0);
+                            self.snapshot()?;
                             return Err(Failure::NeedsHuman(format!("denied by {approver}")));
                         }
                         reply => return Err(Failure::Other(format!("approval: {reply:?}"))),
                     }
                 }
                 Next::Reconcile { key, decision } => self.reconcile_one(key, decision)?,
+                // What the model says is kept; what the step decides is
+                // not in a typed field, so a person decides it.
                 Next::Decide { step } => {
+                    self.ask_model(step)?;
+                    self.snapshot()?;
                     return Err(Failure::NeedsHuman(format!(
-                        "step {} needs a model, and there is none",
+                        "step {} is for the model to decide, and nothing typed records it",
                         step.0
                     )));
                 }
@@ -913,6 +977,11 @@ impl<R: Read, W: Write> Node<R, W> {
             match self.erp(key, effect.class, &call)? {
                 Answer::Value(value) => self.result(key, value)?,
                 Answer::Lost => return Err(Failure::Other("an ERP answer was lost".into())),
+            }
+            // A budget read made again is assessed as the first would have
+            // been.
+            if let (Some(step), "erp.budget.read") = (effect.step, call.tool.0.as_str()) {
+                self.assess(step)?;
             }
         }
         Ok(())
@@ -1172,7 +1241,7 @@ impl<R: Read, W: Write> Node<R, W> {
     /// The source, holding the lease and not fenced, carries out `plan`.
     fn go_on(&mut self, plan: Plan, package: &Path) -> Result<Finish, Failure> {
         let Some((at, destination)) = plan.migrate else {
-            self.resume()?;
+            self.resume(false)?;
             return Ok(Finish::Finished);
         };
         if !self.at_point(at) {
@@ -1197,7 +1266,7 @@ impl<R: Read, W: Write> Node<R, W> {
             return Ok(Finish::Migrated);
         }
         self.abort(epoch)?;
-        self.resume()?;
+        self.resume(false)?;
         Ok(Finish::AbortedAndFinished)
     }
 }
@@ -1230,14 +1299,20 @@ impl<R: Read, W: Write> Node<R, W> {
     }
 
     /// Reconciles every open intent (PAS-0003 step 13), then runs the plan
-    /// to its end and checks and saves the final state.
-    fn resume(&mut self) -> Result<(), Failure> {
+    /// to its end and checks and saves the final state. A destination
+    /// (`arrived`) asks the model once before the plan goes on, at the step
+    /// it stands at; what the model says decides nothing (PAS-0003 §6).
+    fn resume(&mut self, arrived: bool) -> Result<(), Failure> {
         let open = pas_migration::reconcile(&self.state, self.journal.open_intents())
             .map_err(fail("reconcile"))?;
         for intent in open {
             self.reconcile_one(intent.key, intent.decision)?;
         }
         self.pause(Stop::Reconcile)?;
+        if arrived {
+            let step = self.state.execution.cursor.unwrap_or(StepId(0));
+            self.ask_model(step)?;
+        }
         match self.drive(None)? {
             Ended::Finished => {}
             Ended::MigrationPoint => unreachable!("no migration point without a stop"),
@@ -1376,7 +1451,7 @@ impl<R: Read, W: Write> Node<R, W> {
         self.pause(Stop::Rebind)?;
 
         // Steps 13 and 14.
-        self.resume()?;
+        self.resume(true)?;
         Ok(Finish::Finished)
     }
 }

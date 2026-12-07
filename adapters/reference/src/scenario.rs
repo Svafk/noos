@@ -11,8 +11,9 @@
 //!   constraints, grants, the provided fact) and the state that reflects
 //!   them, with the plan not yet started;
 //! - the calls the plan makes, one per step;
-//! - what the model says after the budget check, and the text of the
-//!   approval request and of the approver's answer.
+//! - what the model says after the budget check when the testbed's model
+//!   has nothing scripted, and the text of the approval request and of the
+//!   approver's answer.
 
 use enterprise_procurement::{Entry, Point, journal, state};
 use pas_model::authority::{Quantity, Unit};
@@ -154,7 +155,7 @@ fn message(index: usize) -> Message {
     }
 }
 
-/// What the scripted model says after the budget check: its assessment,
+/// What the example's model says after the budget check: its assessment,
 /// and the fact it infers, before the runtime stamps it.
 pub fn assessment() -> (Message, Fact) {
     let fact = match journal(Point::Completed).swap_remove(INFERRED_FACT) {
@@ -177,14 +178,41 @@ pub fn approval_answer(approver: &str) -> Message {
     answer
 }
 
+/// The approver's refusal, from the approver the testbed named.
+pub fn approval_denial(approver: &str) -> Message {
+    Message {
+        role: Role::Principal,
+        from: Some(pas_model::agent::PrincipalId::new(approver)),
+        parts: vec![Part::Text("Denied.".into())],
+    }
+}
+
+/// What the model said, as the agent's message. It is data: a fact it
+/// infers and a call it proposes are kept in words, and neither is acted on
+/// (PAS-0003 §6: the call made is the one the journal recorded).
+pub fn model_message(text: &str, fact: Option<&str>, proposal: Option<&[u8]>) -> Message {
+    let mut parts = vec![Part::Text(text.into())];
+    if let Some(fact) = fact {
+        parts.push(Part::Text(format!("Inferred: {fact}")));
+    }
+    if let Some(proposal) = proposal {
+        parts.push(Part::Text(format!("Proposed call: {}", hex(proposal))));
+    }
+    Message {
+        role: Role::Agent,
+        from: None,
+        parts,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// The record a destination writes first: which package it accepted
 /// (PAS-0003, step 11).
 pub fn acceptance(package: &[u8; 16]) -> Message {
-    let mut text = String::from("Accepted migration package ");
-    for byte in package {
-        text.push_str(&format!("{byte:02x}"));
-    }
-    text.push('.');
+    let text = format!("Accepted migration package {}.", hex(package));
     Message {
         role: Role::Agent,
         from: None,
@@ -452,6 +480,22 @@ pub fn on_approval_granted(state: &mut State, seq: u64, of: StepId) {
         };
     }
     move_cursor(state);
+}
+
+/// The approver denied, at `seq`, the pending approval of step `of`. The
+/// step that waited for it stays where it is: the plan stops there.
+pub fn on_approval_denied(state: &mut State, seq: u64, of: StepId) {
+    on_entry(state, seq);
+    if let Some(approval) = state
+        .execution
+        .approvals
+        .iter_mut()
+        .find(|approval| approval.step == of && approval.decision == Decision::Pending)
+    {
+        approval.decision = Decision::Denied {
+            at: JournalSeq(seq),
+        };
+    }
 }
 
 /// The cursor is the first step of the plan that is not done; with none
