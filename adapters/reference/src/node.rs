@@ -793,8 +793,9 @@ impl<R: Read, W: Write> Node<R, W> {
     }
 
     /// The model's assessment after the budget check at `step`. A model with
-    /// nothing to say leaves the example's assessment; a fact the model
-    /// infers is recorded with the model as its source, as data.
+    /// nothing to say leaves the example's assessment and its fact; a fact
+    /// the model infers is recorded with the model as its source, as data;
+    /// a model that says something and infers nothing records no fact.
     fn assess(&mut self, step: StepId) -> Result<(), Failure> {
         let (message, mut fact) = scenario::assessment();
         let said = match self.ask_model(step)? {
@@ -1300,8 +1301,9 @@ impl<R: Read, W: Write> Node<R, W> {
 
     /// Reconciles every open intent (PAS-0003 step 13), then runs the plan
     /// to its end and checks and saves the final state. A destination
-    /// (`arrived`) asks the model once before the plan goes on, at the step
-    /// it stands at; what the model says decides nothing (PAS-0003 §6).
+    /// (`arrived`) asks the model before the plan goes on, at the step it
+    /// stands at, once each time it starts; what the model says decides
+    /// nothing (PAS-0003 §6).
     fn resume(&mut self, arrived: bool) -> Result<(), Failure> {
         let open = pas_migration::reconcile(&self.state, self.journal.open_intents())
             .map_err(fail("reconcile"))?;
