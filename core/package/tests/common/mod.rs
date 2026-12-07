@@ -198,7 +198,9 @@ pub fn build_from(entries: Vec<Entry>, state_bytes: Vec<u8>, handover: bool) -> 
                 owned = encode(grant);
                 Body::Grant(&owned)
             }
-            Entry::Other => Body::SchemaDeclaration { model: 1 },
+            Entry::Other => Body::SchemaDeclaration {
+                model: pas_model::SCHEMA_VERSION.into(),
+            },
         };
         let appended = journal
             .append(&signer, at, body, &mut scratch, &mut out)

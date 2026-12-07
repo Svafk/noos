@@ -51,6 +51,7 @@ fn the_choices_the_scenario_does_not_use_match_the_schema() {
         Recipe, RetireReason, Retirement, Source, SummaryRecipe,
     };
     use pas_model::state::{BoundDeclaration, BoundKind};
+    use pas_model::task::Dependency;
     use pas_model::task::{
         Action, BlockReason, Constraint, ConstraintId, Decision, GoalStatus, Rule, StepStatus,
     };
@@ -293,6 +294,19 @@ fn the_choices_the_scenario_does_not_use_match_the_schema() {
         });
     }
 
+    // An approval that depends on the policy, a fact and an artefact.
+    state.execution.approvals[0].depends_on = Some(vec![
+        Dependency::Policy {
+            digest: state.trust.policy.digest,
+        },
+        Dependency::Fact {
+            id: state.memory.facts[0].id,
+        },
+        Dependency::Artefact {
+            digest: state.world.artefacts[0].digest,
+        },
+    ]);
+
     state.check().unwrap();
     let bytes = state.to_bytes();
     assert_eq!(State::from_bytes(&bytes).unwrap(), state);
@@ -309,11 +323,17 @@ fn the_validator_and_the_decoder_agree_on_invalid_states() {
     extra[0] = 0xad;
     extra.extend([0x0c, 0x44, 0xde, 0xad, 0xbe, 0xef]);
 
-    // Another schema version.
+    // Another schema version: a later one, and the one before.
     let mut newer = state(Point::DuringSubmission);
-    newer.version = 2;
+    newer.version = 3;
+    let mut older = state(Point::DuringSubmission);
+    older.version = 1;
 
-    for bytes in [extra, newer.to_bytes()] {
+    // An approval whose list of dependencies is there and empty.
+    let mut empty = state(Point::DuringSubmission);
+    empty.execution.approvals[0].depends_on = Some(Vec::new());
+
+    for bytes in [extra, newer.to_bytes(), older.to_bytes(), empty.to_bytes()] {
         assert!(validate_cbor_bytes("state", CDDL, &bytes).is_err());
         assert!(State::from_bytes(&bytes).is_err());
     }

@@ -9,8 +9,8 @@ PAS specification drafts and recorded decisions.
 | `journal.md` | Journal: encoding, signature envelope, entries, chain, storage | Draft |
 | `ownership.md` | Ownership: lease record, handover, abort, takeover, fencing, fork | Draft, version 0 |
 | `vectors/journal/` | Test vectors for `journal.md` | Draft |
-| `PAS-0001.md` | State model | Draft, schema version 1 |
-| `pas-0001.cddl` | CDDL of the state model | Draft, schema version 1 |
+| `PAS-0001.md` | State model | Draft, schema version 2 |
+| `pas-0001.cddl` | CDDL of the state model | Draft, schema version 2 |
 | `PAS-0002.md` | Package format | Draft, format version 0 |
 | `vectors/package/` | Test vectors for `PAS-0002.md` | Draft |
 | `PAS-0003.md` | Migration: sequence, acceptance, grants, reconciliation, failure | Draft, version 0 |

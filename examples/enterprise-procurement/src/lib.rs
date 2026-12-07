@@ -267,6 +267,7 @@ pub fn state(point: Point) -> State {
         decision,
         expires_at: Some(Timestamp(1_796_472_000_000)),
         used_by,
+        depends_on: None,
     };
     let granted = Decision::Granted { at: JournalSeq(14) };
     let approvals = match point {

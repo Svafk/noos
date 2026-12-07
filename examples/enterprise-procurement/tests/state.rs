@@ -151,10 +151,14 @@ fn a_state_with_a_member_the_schema_does_not_define_is_rejected() {
 
 #[test]
 fn a_state_of_another_schema_version_is_rejected() {
-    let mut newer = state(Point::BeforeApproval);
-    newer.version = 2;
-    assert!(matches!(
-        State::from_bytes(&newer.to_bytes()),
-        Err(pas_model::StateError::UnsupportedVersion(2))
-    ));
+    // A later version, and the one before: a version 1 state is not read as
+    // a version 2 state without the member version 2 adds.
+    for version in [3, 1] {
+        let mut other = state(Point::BeforeApproval);
+        other.version = version;
+        assert!(matches!(
+            State::from_bytes(&other.to_bytes()),
+            Err(pas_model::StateError::UnsupportedVersion(found)) if found == version
+        ));
+    }
 }

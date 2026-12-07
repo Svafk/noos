@@ -424,6 +424,7 @@ pub fn on_approval_requested(state: &mut State, seq: u64, of: StepId) {
         decision: Decision::Pending,
         expires_at,
         used_by: None,
+        depends_on: None,
     });
 }
 

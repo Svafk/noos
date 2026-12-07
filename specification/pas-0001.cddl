@@ -1,4 +1,4 @@
-; PAS-0001 state model, schema version 1.
+; PAS-0001 state model, schema version 2.
 ;
 ; CDDL (RFC 8610) for the objects defined in PAS-0001.md. The encoding is
 ; deterministic CBOR as stated there: every map and array has a definite
@@ -8,7 +8,7 @@
 ; A variant with fields is written [index, [field, ...]].
 
 state = {
-  0: 1,                      ; schema version
+  0: 2,                      ; schema version
   1: seq,                    ; as_of
   2: identity,
   3: intent,
@@ -116,11 +116,16 @@ approval = {
   5: decision,
   ? 6: timestamp,            ; expires_at
   ? 7: idempotency-key,      ; used_by
+  ? 8: [+ dependency],       ; depends_on, in ascending order, none twice
 }
 
 decision = [0, []]                     ; pending
          / [1, [seq]]                  ; granted
          / [2, [seq]]                  ; denied
+
+dependency = [0, [digest]]             ; the policy with this digest
+           / [1, [uint]]               ; the fact with this id
+           / [2, [digest]]             ; the artefact with this digest
 
 ; --- memory ---------------------------------------------------------------
 

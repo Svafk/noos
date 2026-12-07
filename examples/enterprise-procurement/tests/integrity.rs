@@ -182,6 +182,33 @@ fn a_list_out_of_order_or_with_a_repeated_key() {
 }
 
 #[test]
+fn the_dependencies_of_an_approval_out_of_order_repeated_or_empty() {
+    use pas_model::task::Dependency;
+
+    let state = submitting();
+    let policy = Dependency::Policy {
+        digest: state.trust.policy.digest,
+    };
+    let fact = Dependency::Fact {
+        id: state.memory.facts[0].id,
+    };
+    let artefact = Dependency::Artefact {
+        digest: state.world.artefacts[0].digest,
+    };
+
+    // The twin: by kind, then by digest or identifier.
+    let mut kept = submitting();
+    kept.execution.approvals[0].depends_on = Some(vec![policy, fact, artefact]);
+    kept.check().unwrap();
+
+    for list in [vec![fact, policy], vec![artefact, artefact], vec![]] {
+        let mut forged = submitting();
+        forged.execution.approvals[0].depends_on = Some(list);
+        assert_eq!(broken(&forged), IntegrityRule::Order);
+    }
+}
+
+#[test]
 fn steps_that_come_after_each_other() {
     let mut forged = submitting();
     forged.execution.plan[0].after = vec![StepId(2)];

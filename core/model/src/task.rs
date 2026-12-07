@@ -8,6 +8,7 @@ use minicbor::{Decode, Encode};
 use crate::agent::PrincipalId;
 use crate::authority::{BudgetId, ToolId};
 use crate::effect::ToolCall;
+use crate::memory::FactId;
 use crate::primitives::{Digest, IdempotencyKey, JournalSeq, Timestamp};
 
 /// Identifies a goal within a state.
@@ -317,6 +318,44 @@ pub struct Approval {
     /// settled and no longer listed.
     #[n(7)]
     pub used_by: Option<IdempotencyKey>,
+    /// What the approval was decided on besides its call. Absent if it
+    /// depends on nothing else; never present and empty. In ascending order,
+    /// no dependency twice.
+    #[n(8)]
+    pub depends_on: Option<Vec<Dependency>>,
+}
+
+/// Something an approval was decided on besides its call. An approval
+/// covers its call only while each of its dependencies still holds in the
+/// state (PAS-0003, section 6.2).
+///
+/// Dependencies are ordered by kind, then by digest or identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
+pub enum Dependency {
+    /// The policy with this digest: it holds while the state's policy
+    /// reference has this digest.
+    #[n(0)]
+    Policy {
+        /// The digest of the policy.
+        #[n(0)]
+        digest: Digest,
+    },
+    /// The fact with this identifier: it holds while the state has the fact
+    /// and the fact is not retired.
+    #[n(1)]
+    Fact {
+        /// The fact.
+        #[n(0)]
+        id: FactId,
+    },
+    /// The artefact with this digest: it holds while the state names an
+    /// artefact with this digest.
+    #[n(2)]
+    Artefact {
+        /// The digest of the artefact.
+        #[n(0)]
+        digest: Digest,
+    },
 }
 
 impl Approval {

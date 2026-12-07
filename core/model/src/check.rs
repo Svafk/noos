@@ -20,7 +20,8 @@ use crate::task::{Action, Constraint, Decision, Rule, Step, StepId, StepStatus};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntegrityRule {
     /// Rule 1: lists are in their stated order and hold no identifier or
-    /// idempotency key twice.
+    /// idempotency key twice. The dependencies of an approval, if it lists
+    /// any, are in order, none twice, and the list is not empty.
     Order,
     /// Rule 2: everything a member names is listed in the state.
     References,
@@ -141,7 +142,12 @@ impl State {
                 && ascending(facts, |f| f.id)
                 && ascending(&self.world.observations, |o| &o.subject)
                 && ascending(&self.world.artefacts, |a| a.digest)
-                && ascending(effects, |e| e.intent_at),
+                && ascending(effects, |e| e.intent_at)
+                && approvals.iter().all(|a| {
+                    a.depends_on
+                        .as_ref()
+                        .is_none_or(|list| !list.is_empty() && ascending(list, |d| *d))
+                }),
             R::Order,
         )?;
         let mut keys: Vec<_> = effects.iter().map(|e| e.key).collect();
