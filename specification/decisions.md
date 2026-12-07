@@ -71,3 +71,81 @@ These are design arguments. Neither option has been measured.
   envelope defined by PAS. This is settled in the journal design.
 - The hash and signature algorithms.
 - The schema language for the closed, versioned schema of the state model.
+
+## K3. The second runtime
+
+- Status: decided
+- Date: 2026-12-07
+- Applies to: the second, independent implementation that reads and writes
+  journals and packages, holds a lease and migrates an agent to and from the
+  reference runtime
+
+### Decision
+
+The second runtime is a thin runtime in Python, written from the
+specification alone.
+
+1. Its sources are `journal.md`, `PAS-0001.md`, `PAS-0002.md`,
+   `PAS-0003.md`, `ownership.md`, the CDDL and the test vectors. It does not
+   depend on any crate under `core/` or `adapters/`, and those sources are
+   not opened while it is written.
+2. It uses libraries for CBOR, signatures and HPKE other than the ones the
+   reference implementation uses.
+3. It keeps its journal on Stoolap, through the Python driver.
+4. It is run by the migration suite of `conformance/migration` in place of
+   the reference runtime's program, and each runtime accepts a package the
+   other wrote.
+5. Wherever writing it needs something the specification does not say, the
+   specification is changed. The second runtime does not take the answer
+   from the reference code.
+
+### Alternatives considered
+
+- A second runtime in Rust that does not depend on the crates under
+  `core/`, as `conformance/package-verifier` does for the package.
+- An adapter that puts PAS on an existing agent framework, in Python or
+  TypeScript.
+- A thin runtime in Go or TypeScript, written from the specification alone.
+
+### Rationale
+
+- The second runtime exists to show that the specification is enough
+  without the reference code. Another language with other libraries tests
+  the places where two implementations can differ without an error: the
+  deterministic encoding, the labels of the signature envelope and the HPKE
+  profile. A second runtime in Rust would be likely to share those
+  libraries, and with them their assumptions.
+- A Stoolap driver for Python is published (`stoolap-python` 0.5.2, read
+  from the package index on 2026-12-07). A driver for Go was not looked
+  for.
+- An adapter on an existing framework adds the mapping of that framework's
+  state to PAS-0001 and a dependency on its releases. It is a later step,
+  not a test of the specification.
+
+These are design arguments. The Python driver for Stoolap and the Python
+libraries for CBOR, COSE and HPKE have not been tried against the profiles
+of the specification.
+
+### Costs accepted
+
+- A second toolchain: the check and CI run Python beside Rust.
+- The encoding rules, the signature envelope and the HPKE profile are
+  built a second time.
+- The command line and the test world's frames that the migration suite
+  speaks are described only beside the reference runtime today. They have
+  to be written down before a second program can be written without
+  reading the reference runtime's code.
+
+### Limit
+
+The second runtime is written by the authors of the reference
+implementation, who have read its code. Its independence is that of its
+language, its libraries and its sources, as listed above, and not that of
+a separate team. Results obtained with it are reported with this limit.
+
+### Left open
+
+- Which Python libraries are used, and the lowest Python version.
+- The comparison with other ways of moving an agent, and the change of
+  model during a migration. Both belong to the same work item and are not
+  part of this decision.
